@@ -130,6 +130,12 @@ It also governs the Responses expanded-history bound when resolving
 16 MiB per-entry and 64 MiB total local storage budget, so requests exceeding
 16 MiB should use `store: false`.
 
+Client tool schemas are embedded in prompts by default. Set
+`MERIDIAN_AGY_INLINE_TOOL_SCHEMAS=0` or `antigravity.inlineToolSchemas: false`
+to send names instead and rely on the `meridian_client` MCP catalog for exact
+schemas. Prompt rendering, replay and continuation budgets use the selected
+representation. Client tool validation remains unchanged.
+
 Keep the existing byte guard and apply a separate estimated token guard to
 submitted inputs. The count endpoint and the guard use a conservative estimate
 that charges ASCII at `bytes / 4` (`0.25` tokens/char), 2-byte UTF-8 code

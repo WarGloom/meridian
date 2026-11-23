@@ -1,4 +1,4 @@
-import { blocks, renderAgPrompt, type AgBlock, type AgMessage, type AgRequest } from './antigravityProtocol'
+import { blocks, renderAgPrompt, type AgBlock, type AgMessage, type AgPromptOptions, type AgPromptOptions, type AgRequest } from './antigravityProtocol'
 
 /**
  * ASCII retains byte/4, 2-byte UTF-8 code points (U+0080-U+07FF: Latin Extended,
@@ -31,7 +31,7 @@ export function countAgImages(messages: AgMessage[]): number {
 }
 
 /** Planning estimate only: agy exposes neither its tokenizer nor hidden harness context. */
-export function estimateAgTokens(request: AgRequest, continuation = false, nativeTools: string[] = [], suffix = "") {
+export function estimateAgTokens(request: AgRequest, options: Pick<AgPromptOptions, "continuation" | "inlineToolSchemas"> = {}, nativeTools: string[] = [], suffix = "") {
   let unprocessedMedia = 0
   function attachment(block: Exclude<AgBlock, { type: 'tool_use' | 'tool_result' }>): { type: 'text'; text: string } {
     if (block.type === 'text') return block
@@ -48,7 +48,7 @@ export function estimateAgTokens(request: AgRequest, continuation = false, nativ
     return attachment(block)
   }) }))
   return {
-    input_tokens: estimateAgTextTokens(renderAgPrompt({ ...request, messages }, nativeTools, { continuation }) + suffix) + countAgImages(request.messages) * AG_IMAGE_TOKENS,
+    input_tokens: estimateAgTextTokens(renderAgPrompt({ ...request, messages }, nativeTools, options) + suffix) + countAgImages(request.messages) * AG_IMAGE_TOKENS,
     estimated: true,
     estimation: { method: 'ascii/4-plus-2byte*0.75-plus-3plus-utf8-bytes', image_tokens_per_attachment: AG_IMAGE_TOKENS, includes_cli_context: false, exact_tokenizer_available: false, excluded_unprocessed_media: unprocessedMedia },
   }
