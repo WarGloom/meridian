@@ -89,12 +89,12 @@ function splitFinalUnits(messages: AgMessage[]): { units: AgMessage[][]; current
 }
 
 /** Plan everything before spawning: no partially loaded histories on cap/size failures. */
-export function planAgHistory(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000): string[] {
-  const full = renderAgPrompt(request, native) + suffix
+export function planAgHistory(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000, inlineToolSchemas = true): string[] {
+  const full = renderAgPrompt(request, native, { inlineToolSchemas }) + suffix
   if (Buffer.byteLength(full) <= limit && estimateAgTextTokens(full) <= tokenLimit) return [full]
   const { units, current } = splitFinalUnits(request.messages)
   const finalRequest = { ...request, messages: current }
-  const final = assertAgStep('The earlier input steps contain completed conversation history. Use it together with the current user goal and latest messages in this final step.\n\n' + renderAgPrompt(finalRequest, native) + suffix, limit, tokenLimit)
+  const final = assertAgStep('The earlier input steps contain completed conversation history. Use it together with the current user goal and latest messages in this final step.\n\n' + renderAgPrompt(finalRequest, native, { inlineToolSchemas }) + suffix, limit, tokenLimit)
   const steps = packHistory(units, limit, maxSteps, tokenLimit)
   steps.push(final)
   if (steps.length > maxSteps) throw new AntigravityError(`prompt is too long: cold history replay exceeds ${maxSteps} input steps`)

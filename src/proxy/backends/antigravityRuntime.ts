@@ -152,7 +152,7 @@ export class AntigravityRun {
     if (maxTokens < 1) throw new AntigravityError("prompt is too long: output reserve exceeds the estimated context budget")
     // Images are read later with view_file, so they consume context but not the step's own text limit.
     const singleTokens = Math.min(maxTokens, contextTokens - (request.max_tokens ?? 8192) - 32 - images * AG_IMAGE_TOKENS)
-    const full = renderAgPrompt(request, native, { continuation: this.restored !== undefined }) + this.promptSuffix
+    const full = renderAgPrompt(request, native, { continuation: this.restored !== undefined, inlineToolSchemas: this.runtime.options.inlineToolSchemas }) + this.promptSuffix
     const eligible = this.splitEligible(request)
     if (this.restored) {
       try {
@@ -165,10 +165,10 @@ export class AntigravityRun {
       }
     }
     if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return [full]
-    if (limits.chunked && eligible && estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) <= contextTokens) {
+    if (limits.chunked && eligible && estimateAgTokens(request, { inlineToolSchemas: this.runtime.options.inlineToolSchemas }).input_tokens + (request.max_tokens ?? 8192) <= contextTokens) {
       let steps: string[]
       try {
-        steps = planAgHistory(request, native, this.promptSuffix, this.stepBytes, limits.maxSteps, maxTokens)
+        steps = planAgHistory(request, native, this.promptSuffix, this.stepBytes, limits.maxSteps, maxTokens, this.runtime.options.inlineToolSchemas)
       } catch (error) {
         if (!isPromptTooLong(error)) throw error
         try { return this.admitSplit(request, maxTokens, images) }
@@ -178,7 +178,7 @@ export class AntigravityRun {
     }
     try {
       if (singleTokens < 1) throw new AntigravityError("prompt is too long: images exceed the estimated Antigravity context budget")
-      return [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })]
+      return [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens, inlineToolSchemas: this.runtime.options.inlineToolSchemas })]
     } catch (error) {
       if (!eligible || !isPromptTooLong(error)) throw error
       return this.admitSplit(request, maxTokens, images)
@@ -208,7 +208,7 @@ export class AntigravityRun {
   }
   fitsContinuation(request: AgRequest): boolean {
     const delta = { ...request, messages: request.messages.slice(this.history.length) }
-    return this.contextFits(estimateAgTokens(delta, true, agNativeTools(this.runtime.options), this.promptSuffix).input_tokens, request.max_tokens)
+    return this.contextFits(estimateAgTokens(delta, { continuation: true, inlineToolSchemas: this.runtime.options.inlineToolSchemas }, agNativeTools(this.runtime.options), this.promptSuffix).input_tokens, request.max_tokens)
   }
   private writeInput(prompt: string, imageTokens = 0): void {
     this.writtenTokens += estimateAgTextTokens(prompt) + 32 + imageTokens
@@ -895,7 +895,7 @@ export class AntigravityRuntime {
       if (!(await this.availableModels()).includes(request.model)) throw new AntigravityError("Unknown Antigravity model; use GET /v1/models for account model slugs")
       if (this.draining) throw new AntigravityError("Antigravity is shutting down", 503, "api_error")
       if (signal?.aborted) throw new AntigravityError("Request cancelled", 499, "api_error")
-      const restored = !reusable && estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) + 32 <= this.historyLimits.contextBudget(request.model) ? this.nativeSessions?.claim(request) : undefined
+      const restored = !reusable && estimateAgTokens(request, { inlineToolSchemas: this.runtime.options.inlineToolSchemas }).input_tokens + (request.max_tokens ?? 8192) + 32 <= this.historyLimits.contextBudget(request.model) ? this.nativeSessions?.claim(request) : undefined
       const run = new AntigravityRun(this, request, restored)
       if (restored) this.restored++
       this.runs.set(run.id, run)
@@ -935,7 +935,7 @@ export class AntigravityRuntime {
       if (session) res.setHeader("mcp-session-id", session)
       const scopedId = session ? session + ":" + typeof rpc.id + ":" + rpc.id : rpc.id
       let result: unknown
-      const parallel = parallelAgTool(run.request)
+      const parallel = parallelAgTool(run.request, this.options.inlineToolSchemas)
       const tools = [...availableAgTools(run.request), ...(parallel ? [parallel] : [])]
       if (rpc.method === "initialize") result = { protocolVersion: rpc.params?.protocolVersion ?? "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "meridian-client-tools", version: "1" } }
       else if (rpc.method === "tools/list") result = { tools: tools.map(t => ({ name: t.name, description: t.description ?? t.name, inputSchema: t.input_schema })) }
