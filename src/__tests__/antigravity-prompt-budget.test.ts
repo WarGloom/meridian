@@ -28,6 +28,13 @@ const agentic = (rounds: number, size: number, lastSize = size) => {
 const resultAt = (history: Hist, round: number) => String(history[2 + 2 * round]!.content[0].content)
 
 describe("Antigravity prompt byte limit", () => {
+  it("omits client schemas when inline schemas are disabled", () => {
+    const request = parseAgRequest({ model: "fixture-model", messages: [{ role: "user", content: "run" }], tools: [{ name: "lookup", input_schema: { type: "object", properties: { unique_schema_field: { type: "string" } } } }] })
+    expect(renderAgPrompt(request)).toContain("unique_schema_field")
+    const compact = renderAgPrompt(request, [], { inlineToolSchemas: false })
+    expect(compact).not.toContain("unique_schema_field")
+    expect(compact).toContain("lookup")
+  })
   it("leaves a prompt that fits byte-for-byte unchanged", () => {
     const request = session(3, 1000)
     expect(renderAgPromptWithinLimit(request, [], "\nsuffix")).toBe(renderAgPrompt(request, []) + "\nsuffix")

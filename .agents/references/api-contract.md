@@ -133,6 +133,11 @@ numeric budget adaptation occurred, and `x-meridian-effective-model` /
 health exposes `thinkingBudgets`, and effective model IDs appear in responses
 and telemetry. This does not provide native token limits.
 
+`antigravity.inlineToolSchemas` defaults to true. Setting it to false, or setting
+`MERIDIAN_AGY_INLINE_TOOL_SCHEMAS=0`, omits client tool schemas from submitted
+prompts and uses the `meridian_client` MCP catalog instead. An explicit backend
+option takes precedence over the environment variable.
+
 Antigravity token counts are planning estimates. `estimation.method` now
 identifies the ASCII byte/4 estimate plus a conservative non-ASCII UTF-8 byte
 allowance. Dense Unicode input can return a higher estimate and hit the per-step

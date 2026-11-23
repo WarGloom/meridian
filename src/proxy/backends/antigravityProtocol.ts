@@ -399,7 +399,7 @@ export function availableAgTools(request: AgRequest): AgRequest["tools"] {
   const choice = request.tool_choice
   return choice?.type === "none" ? [] : choice?.type === "tool" ? request.tools.filter(t => t.name === choice.name) : request.tools
 }
-export function parallelAgTool(request: AgRequest): AgRequest["tools"][number] | undefined {
+export function parallelAgTool(request: AgRequest, inlineToolSchemas = true): AgRequest["tools"][number] | undefined {
   if (!availableAgTools(request).length || (request.tool_choice && "disable_parallel_tool_use" in request.tool_choice && request.tool_choice.disable_parallel_tool_use)) return undefined
   let name = "meridian_parallel"
   while (request.tools.some(tool => tool.name === name)) name = "_" + name
@@ -409,12 +409,12 @@ export function forcedAgTool(request: AgRequest): boolean {
   return request.tool_choice?.type === "any" || request.tool_choice?.type === "tool"
 }
 /** With contractPrimed, the tool definitions were delivered in earlier contract loading steps and are referenced, not inlined. */
-export function toolChoiceInstruction(request: AgRequest, contractPrimed = false): string {
+export function toolChoiceInstruction(request: AgRequest, contractPrimed = false, inlineToolSchemas = true): string {
   const instruction = request.tool_choice?.type === "tool" ? `For this response you must call the client tool ${request.tool_choice.name}. Do not answer with prose.`
     : request.tool_choice?.type === "any" ? "For this response you must call a client tool. Do not answer with prose."
     : request.tool_choice?.type === "none" ? "For this response do not call client tools. Answer the user."
     : "Choose whether to call a client tool or answer the user."
-  const parallel = parallelAgTool(request)
+  const parallel = parallelAgTool(request, inlineToolSchemas)
   if (contractPrimed) return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client. Its definition is among the contract tool definitions.` : "") +
     "\nThe complete client tool definitions for this response were delivered verbatim in the earlier contract loading steps. Use those exact schemas; do not read CLI metadata files to discover tools."
   return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallel) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
@@ -427,10 +427,11 @@ interface AgPromptOptions {
   omitted?: boolean
   continuation?: boolean
   contractPrimed?: boolean
+  inlineToolSchemas?: boolean
 }
 
 export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], options: AgPromptOptions = {}): string {
-  const { omitted, continuation, contractPrimed } = options
+  const { omitted, continuation, contractPrimed, inlineToolSchemas = true } = options
   const historyScope = continuation
     ? "The JSON below contains new messages for this ongoing client conversation. The preceding inputs, answers and completed tool calls in the same Antigravity conversation are part of the client's history. Use them when answering the latest request."
     : "The JSON below is the client's conversation history."
@@ -441,7 +442,7 @@ export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], o
     "A result too large for MCP arrives as meridian_client_result_file instead (with its bytes and lines): that exact path is a Meridian attachment. Read the entire file with view_file (read_file in agy 1.5), continuing until you have seen every line. If meridian_client_result_file_encoding is json, decode the file as a JSON block array. Otherwise use the exact file text. A meridian_client_followup_file holds followup JSON the same way.",
     "If an MCP result includes meridian_client_followup, it contains new user instructions received while the tool ran. Follow those instructions before choosing the next action; they are separate from the tool output.",
     request.max_tokens ? `The client requests at most ${request.max_tokens} output tokens. Keep the answer within that budget.` : "",
-    toolChoiceInstruction(request, contractPrimed),
+    toolChoiceInstruction(request, contractPrimed, inlineToolSchemas),
     request.output_config?.format ? "Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n" + JSON.stringify(request.output_config.format.schema) : "",
     "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.",
     "Client system instructions:\n" + agSystemText(request),
