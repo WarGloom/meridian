@@ -766,7 +766,8 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     // Structured output keeps the single-input policy, so the default split does not apply.
     const response = await send({ ...initial("a".repeat(200000)), tools: [], output_config: { format: { type: "json_schema", schema: { type: "object" } } } })
     expect(response.status).toBe(400)
-    expect(JSON.stringify(await response.json())).toMatch(/prompt is too long/)
+    expect(response.headers.get("x-should-retry")).toBe("false")
+    expect(await response.json()).toMatchObject({ error: { type: "invalid_request_error", message: expect.stringMatching(/Shorten.*file.*reference/) } })
   })
   it("shrinks an old tool result of a replayed history to fit agy's input limit and keeps the newest result intact", async () => {
     const { send } = fixture()
@@ -1342,9 +1343,17 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
     }))
     try {
       process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = "1"
-      const responsesPrefix = '{"model":"fixture-model","input":"'
-      const responsesSuffix = '"}'
-      const responsesNearLimit = responsesPrefix + "x".repeat(1_048_547 - responsesPrefix.length - responsesSuffix.length) + responsesSuffix
+      const responsesPrefix = '{"model":"fixture-model","input":['
+      const responsesTurns = [
+        '{"role":"user","content":"' + "x".repeat(170_000) + '"}',
+        '{"role":"assistant","content":"' + "a".repeat(170_000) + '"}',
+        '{"role":"user","content":"' + "x".repeat(170_000) + '"}',
+        '{"role":"assistant","content":"' + "a".repeat(170_000) + '"}',
+        '{"role":"user","content":"' + "x".repeat(170_000) + '"}',
+        '{"role":"assistant","content":"' + "a".repeat(170_000) + '"}',
+      ].join(",") + ',{"role":"user","content":"'
+      const responsesSuffix = '"}]}'
+      const responsesNearLimit = responsesPrefix + responsesTurns + "x".repeat(1_048_547 - responsesPrefix.length - responsesTurns.length - responsesSuffix.length) + responsesSuffix
       expect(Buffer.byteLength(responsesNearLimit)).toBe(1_048_547)
       expect(Buffer.byteLength(responsesNearLimit)).toBeLessThanOrEqual(oneMiB)
 
@@ -1355,9 +1364,9 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
       expect(translatedSizes).toHaveLength(1)
       expect(translatedSizes[0]).toBeGreaterThan(oneMiB)
 
-      const chatPrefix = '{"model":"fixture-model","messages":[{"role":"user","content":"'
+      const chatPrefix = '{"model":"fixture-model","messages":['
       const chatSuffix = '"}]}'
-      const chatNearLimit = chatPrefix + "x".repeat(1_048_547 - chatPrefix.length - chatSuffix.length) + chatSuffix
+      const chatNearLimit = chatPrefix + responsesTurns + "x".repeat(1_048_547 - chatPrefix.length - responsesTurns.length - chatSuffix.length) + chatSuffix
       expect(Buffer.byteLength(chatNearLimit)).toBe(1_048_547)
       expect(Buffer.byteLength(chatNearLimit)).toBeLessThanOrEqual(oneMiB)
 
@@ -1368,7 +1377,7 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
       expect(translatedSizes).toHaveLength(2)
       expect(translatedSizes[1]).toBeGreaterThan(oneMiB)
 
-      const responsesOverLimit = responsesPrefix + "x".repeat(oneMiB + 1 - responsesPrefix.length - responsesSuffix.length) + responsesSuffix
+      const responsesOverLimit = '{"model":"fixture-model","input":"' + "x".repeat(oneMiB + 1 - 36) + '"}'
       expect(Buffer.byteLength(responsesOverLimit)).toBe(oneMiB + 1)
       const responsesRejected = await postRaw("/v1/responses", responsesOverLimit)
       expect(responsesRejected.status).toBe(413)

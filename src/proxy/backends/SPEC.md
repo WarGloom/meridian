@@ -239,12 +239,23 @@ warm admission estimate includes this prompt text and the native tool catalog,
 but it renders attachments as placeholders, so it is only a pre-check. The
 rendered continuation is checked again before Meridian writes it. When either
 check finds that a continuation would exceed the budget, retire the cached
-process and start a bounded fresh replay in the same request. A live client
-tool-result batch is charged at its full text, with the image surcharge,
-although agy receives it as bounded MCP replies, because agy reads spilled
-files into its context within the same turn. A batch that would exceed the
-context budget returns 400 `prompt is too long` before any of its results
-resolves a pending call; Meridian never resolves part of a batch.
+process and start a bounded fresh replay in the same request. Do not partially
+resolve an oversized client tool batch.
+The 180,000-byte default applies to cold replay, warm input and live tool
+results. An oversized newest typed instruction fails with a non-retryable 400
+before changing the conversation. If a later request includes it in history,
+keep its head and tail and mark the omitted bytes. Reduce tool result text
+largest-first, only until the frame fits. The marker includes the tool name,
+call ID, original UTF-8 bytes and omitted UTF-8 bytes. Retain result IDs,
+pairing, and non-text blocks; do not change the client history used for replay
+identity. For an over-budget live batch without native tool grants, close the
+pending process before delivering results and replay the completed batch in a
+bounded stdin step. When native tools are granted, reduce the batch in place
+instead of replaying potential side effects. Accepted live results, including
+those reduced to fit the step budget, still use the separate MCP inline limit
+and the allow-listed file delivery above. Emit one count-and-byte summary per request that reduces or rejects
+input, never the payload.
+
 
 Gemini 3.8 Flash and the Gemini 4 Argon, Carbon, Hydrogen, and Neon variants
 use 1,000,000 estimated tokens against their reported 1,048,576-token
