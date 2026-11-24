@@ -74,10 +74,9 @@ When running from a checkout, replace `meridian` with `node dist/cli.js` after
 
 ## Read-only CLI timeout recovery
 
-Before generation, Meridian verifies the official CLI version and its current
-subscription configuration. Simultaneous checks in one runtime share the same
-in-flight check; later requests validate again. Version validation precedes the
-configuration command.
+Before generation, Meridian records the official CLI version for diagnostics
+and verifies the current subscription configuration. Simultaneous checks in
+one runtime share the same in-flight check; later requests validate again.
 
 Both `/config` and `agy models` discovery probes have a 20-second deadline. If either times out, Meridian terminates
 and joins it (forcing termination after one second if needed), waits 250 ms, and
@@ -85,11 +84,11 @@ retries that read-only command once. Generation still requires a successful,
 validated configuration response. Both attempts timing out returns an explicit
 failure; no model request is sent by that admission. Command exits, missing
 executables, oversized output, malformed configuration, disallowed providers,
-paid overage and unsupported versions are not retried. Shutdown cancels active
+and paid overage are not retried. Shutdown cancels active
 probes and prevents retry. Failed version/configuration/model probes also impose
 a five-second account-check cooldown with HTTP 503 and `Retry-After`; no old
-successful authorization is reused. Configuration refusals and unsupported
-versions still require operator correction.
+successful authorization is reused. Invalid or unsafe configuration still
+requires operator correction.
 
 Diagnostics report reason, attempt, elapsed time, deadline, exit/signal and output
 size without exposing CLI configuration contents. A recovered timeout is logged.
@@ -220,12 +219,12 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_TURN_MAX_DURATION_MS` | `7200000` | Absolute per-turn deadline including client tool waits; also passed as CLI `--print-timeout` on every turn (including tool-less turns) |
 | `MERIDIAN_AGY_TOOL_TIMEOUT_MS` | `60000` | Pending client tool-result deadline |
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
-| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last. When the current request or the client's system text and tool definitions alone do not fit, Meridian splits them verbatim across several inputs (see [Warm context and cold replay](#warm-context-and-cold-replay)); a request that still does not fit, or that uses structured output or native grants, returns 400 `prompt is too long`. `0` disables it. |
+| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | Optional lower UTF-8 byte bound. `0` disables this secondary bound, not `MERIDIAN_AGY_HISTORY_STEP_BYTES`. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
 | `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `480000` | Estimated context safety budget derived from a 512K model window; 1–512000. Includes an output reserve. This is not a provider limit or a retention guarantee. |
-| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input; only a request whose newest turn or client contract cannot fit one input is split into several inputs without this flag. |
-| `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each multi-step input; 1–190000. |
-| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total multi-step inputs including the final request; 1–64. |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to enable bounded multi-step cold replay also for eligible requests without a workspace agent. |
+| `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | UTF-8 byte bound for all agy inputs, including warm client tool batches; 1–190000. |
+| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total multi-step replay inputs including the final request; 1–64. |
 
 The context safety budget is selected before cold replay and continuation.
 `gpt-oss-120b-medium` defaults to 120,000 tokens, leaving headroom below the
@@ -233,6 +232,16 @@ The context safety budget is selected before cold replay and continuation.
 the 480,000-token safety budget, including the measured Claude 5.5 and
 Gemini routes. An explicit `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` applies to all
 models on that instance.
+
+Meridian keeps the head and tail of oversized historical text and tool results and marks the omission. An oversized new typed message returns a 400: shorten it or put the content into a file and reference the file.
+
+Meridian sends up to 600,000 UTF-8 bytes of client system instructions through a
+private workspace agent (`--agent`). It waits for agy to confirm the agent before
+sending input. The instructions count toward the estimated context budget, not
+the per-input bound. A system change starts a fresh process with the new text.
+If that process cannot fit the conversation in one input, Meridian tries
+bounded multi-step replay before single-input trimming. It keeps one input
+for structured output, native capability grants, and exact native restores.
 
 Capacity exhaustion returns 429 with `Retry-After`. No unbounded request queue
 is created. Bodies are capped at 8 MiB; upstream stdout is capped at 16 MiB.
@@ -336,13 +345,33 @@ The provider card exposes capabilities and their practical limits. An attached s
 is configured by its owner. Sign into Google using the official CLI; the desktop
 app does not collect Google credentials or repurpose Claude profile login.
 
+
+## Claude priority pool
+
+Combined mode can use the one signed-in agy account as an opt-in Claude
+priority candidate. See [profile order](profiles.md#use-the-signed-in-agy-account-in-the-claude-priority-pool).
+The candidate supports exact catalog variants of `claude-sonnet-5-5` and
+`claude-opus-5-5`. It uses the matching low, medium or high model slug, not
+the CLI effort flag. Without explicit effort, Meridian selects high if listed.
+This is Meridian policy, not a guarantee about Claude’s own default effort.
+
+Client tool rounds require the existing agy bridge and durable agy state.
+The saved delivery proof retains the existing 30-minute and 128-entry limits.
+A long permission wait can outlast that proof. If the proof is missing,
+Meridian refuses the continuation rather than starting it on another account.
+Native browser and subagent grants are not eligible for this pool.
+
 ## Compatibility and operational contract
 
-The text/client-tools gate accepts official `agy` **1.5.13**, **1.5.15**, and **1.5.16**.
-The macOS 1.2.7 acceptance below predates these gate moves and awaits a 1.5.13
-re-run on that platform.
-An unverified CLI update is refused before a new model process starts. Validate
-new versions with the live gates below before changing the compatibility gate.
+The version string does not grant or deny admission. Meridian requires the
+current configuration and model catalog formats, and rejects CLI launch
+failures or incompatible stream output. These checks do not qualify future
+releases; use the live gates below to verify observed behavior and tool policy.
+The TSV configuration must contain exactly one row for each safety setting.
+The values for `customModelsConfig`, `modelProvider`, and `gcp` must be empty.
+The value for `useG1Credits` must be exactly `false`.
+Linux live evidence includes agy **1.5.17**. The older macOS 1.2.7 acceptance
+predates the current account configuration contract.
 `/health` still reports Linux as `preview` and macOS as `supported` until each
 platform has full 1.5.13 client evidence. Windows
 process-tree termination and hook quoting are implemented and exercised in CI;
@@ -662,36 +691,7 @@ and context budgets bound how far that reuse can grow. On context exhaustion,
 the next ordinary continuation starts a fresh trimmed conversation, which can
 then reuse its process again. A cold replay can shorten or omit older completed
 turns. The latest user instruction and complete retained tool pairs are kept.
-
-When even the newest turn cannot fit one input, Meridian splits the request
-across several inputs in the same agy process instead of failing. This applies
-to new, restored and warm conversations. Completed history goes in its own
-inputs, as with optional chunking. Then, only as far as needed, the client's
-tool definitions, its system text and the largest text blocks of the current
-user message move verbatim into labeled earlier inputs. Each such input asks the
-model to store the text and reply ACK. The final input keeps the start and end
-of each moved text beside a marker that names its parts (shorter, or the marker
-alone, when the final input is still too large; each shorter size replans from
-the start), and asks the model to act on the complete request. Client
-`system`-role steering messages are never moved or split: every turn that
-contains steering stays whole and verbatim in the final input, in conversation
-order, wherever it appears. Text Meridian renders for an image, document or
-media attachment does not count as the user's typed request. Tools stay disabled until the final input, and the
-ACK replies are not part of the client answer. Because a moved request part is
-live text, the model may try a tool while it loads; Meridian denies the attempt
-and continues, and the final input tells the model that tools are now available.
-An attempt while old history loads still fails the request. Nothing runs before
-the final input in either case. Tool calls, tool results and
-steering are never split: a newest turn whose tool results alone exceed one
-input, steering too large for the final input, an oversized pending
-tool-result batch, structured output, and native browser/subagent grants still
-fail with 400 `prompt is too long`. The split uses
-the `MERIDIAN_AGY_HISTORY_STEP_BYTES`, `MERIDIAN_AGY_MAX_STEP_TOKENS`,
-`MERIDIAN_AGY_HISTORY_MAX_STEPS` and context limits; a plan over any of them
-fails before the model starts, and its error lists the sizes of the tool
-definitions, system text, messages and any steering. A single-input cold trim
-never drops steering that follows the user's typed request; when keeping it
-does not fit, the request goes to the split instead.
+If the latest content still cannot fit, the request fails explicitly.
 The step estimate reserves one token per non-ASCII UTF-8 byte, intentionally
 overestimating many dense CJK inputs. With the default settings, a CJK-only input
 around 54 KB may now need splitting even though it fit the older byte guard.
@@ -705,10 +705,7 @@ telemetry. Structured output or native browser/subagent grants use one bounded
 cold input. Dense histories with tools have encountered native subscriber lag
 even when each planned step fits, so chunking remains opt-in.
 The final input explicitly includes the most recent user goal when the last
-unit has no typed request of its own and either carries tool results or
-attachments or follows a goal that has no assistant answer yet; it also keeps
-every steering turn. The client images in the planned messages count against
-the context budget. Plans exceeding the step count or an indivisible
+unit is only a tool result. Plans exceeding the step count or an indivisible
 unit's input budget fail before starting the model.
 
 ## What the remaining limits mean
