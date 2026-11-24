@@ -15,11 +15,24 @@ export class AntigravityError extends Error {
 }
 
 /** Preserve actionable account failures without retrying a potentially executed tool. */
-export function classifyAgFailure(message: string): AntigravityError {
+export class AgPoolFailure extends AntigravityError {
+  readonly kind: "provider_quota" | "capacity" | "account_cooldown"
+  constructor(kind: AgPoolFailure["kind"], message: string, retryAfter: number) {
+    super(message, kind === "account_cooldown" ? 503 : 429, kind === "account_cooldown" ? "api_error" : "rate_limit_error", retryAfter)
+    this.kind = kind
+  }
+}
+
+export function classifyAgFailure(message: string, providerResult = false): AntigravityError {
   if (/INVALID_ARGUMENT/.test(message)) return new AntigravityError(message)
   if (/rate.?limit|quota|resource.exhausted|too many requests|\b429\b/i.test(message)) {
     const seconds = /retry(?:[- ]after| in)[:= ]+(\d+)\s*(?:s|seconds)?/i.exec(message)?.[1]
-    return new AntigravityError(message, 429, "rate_limit_error", seconds ? Math.min(86400, Math.max(1, Number(seconds))) : 60)
+    const reset = /\bresets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\b/i.exec(message)
+    const resetSeconds = reset && (reset[1] || reset[2] || reset[3]) ? Number(reset[1] ?? 0) * 3600 + Number(reset[2] ?? 0) * 60 + Number(reset[3] ?? 0) : undefined
+    const hint = seconds ? Number(seconds) : resetSeconds
+    const wait = hint === undefined ? 60 : Math.min(86400, Math.max(1, hint))
+    return providerResult ? new AgPoolFailure("provider_quota", message, wait)
+      : new AntigravityError(message, 429, "rate_limit_error", wait)
   }
   if (/unauthenticated|authentication required|sign.?in required|login required|token expired/i.test(message)) return new AntigravityError(message, 401, "authentication_error")
   if (/overloaded|service unavailable|\b503\b|\b529\b/i.test(message)) return new AntigravityError(message, 503, "overloaded_error")
@@ -403,35 +416,30 @@ export function parallelAgTool(request: AgRequest, inlineToolSchemas = true): Ag
   if (!availableAgTools(request).length || (request.tool_choice && "disable_parallel_tool_use" in request.tool_choice && request.tool_choice.disable_parallel_tool_use)) return undefined
   let name = "meridian_parallel"
   while (request.tools.some(tool => tool.name === name)) name = "_" + name
-  return { name, description: "Execute independent client tools concurrently in one batch. Use this for parallel requests, including repeated calls to the same tool with different arguments. Each result identifies its original name and input. Follow the exact client schemas supplied in the prompt.", input_schema: { type: "object", properties: { calls: { type: "array", minItems: 2, maxItems: 16, items: { type: "object", properties: { name: { type: "string", enum: availableAgTools(request).map(tool => tool.name) }, arguments: { type: "object" } }, required: ["name", "arguments"], additionalProperties: false } } }, required: ["calls"], additionalProperties: false } }
+  return { name, description: "Execute independent client tools concurrently in one batch. Use this for parallel requests, including repeated calls to the same tool with different arguments. Each result identifies its original name and input. Follow the exact client schemas " + (inlineToolSchemas ? "supplied in the prompt." : "in the meridian_client MCP catalog."), input_schema: { type: "object", properties: { calls: { type: "array", minItems: 2, maxItems: 16, items: { type: "object", properties: { name: { type: "string", enum: availableAgTools(request).map(tool => tool.name) }, arguments: { type: "object" } }, required: ["name", "arguments"], additionalProperties: false } } }, required: ["calls"], additionalProperties: false } }
 }
 export function forcedAgTool(request: AgRequest): boolean {
   return request.tool_choice?.type === "any" || request.tool_choice?.type === "tool"
 }
-/** With contractPrimed, the tool definitions were delivered in earlier contract loading steps and are referenced, not inlined. */
-export function toolChoiceInstruction(request: AgRequest, contractPrimed = false, inlineToolSchemas = true): string {
+export function toolChoiceInstruction(request: AgRequest, inlineToolSchemas = true): string {
   const instruction = request.tool_choice?.type === "tool" ? `For this response you must call the client tool ${request.tool_choice.name}. Do not answer with prose.`
     : request.tool_choice?.type === "any" ? "For this response you must call a client tool. Do not answer with prose."
     : request.tool_choice?.type === "none" ? "For this response do not call client tools. Answer the user."
     : "Choose whether to call a client tool or answer the user."
   const parallel = parallelAgTool(request, inlineToolSchemas)
-  if (contractPrimed) return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client. Its definition is among the contract tool definitions.` : "") +
-    "\nThe complete client tool definitions for this response were delivered verbatim in the earlier contract loading steps. Use those exact schemas; do not read CLI metadata files to discover tools."
-  return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallel) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
+  return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + (inlineToolSchemas ? JSON.stringify(parallel) : "") : "") + (inlineToolSchemas ? "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request)) : "\nClient tools and their exact schemas come from the meridian_client MCP catalog; do not read CLI metadata files to discover tools.\nClient tool names: " + JSON.stringify(availableAgTools(request).map(tool => tool.name)))
 }
-/** The client system instructions as one text, as rendered into the prompt. */
 export function agSystemText(request: AgRequest): string {
   return typeof request.system === "string" ? request.system : request.system?.map(b => b.text).join("\n") ?? ""
 }
-interface AgPromptOptions {
+export interface AgPromptOptions {
+  inlineToolSchemas?: boolean
   omitted?: boolean
   continuation?: boolean
-  contractPrimed?: boolean
-  inlineToolSchemas?: boolean
 }
 
 export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], options: AgPromptOptions = {}): string {
-  const { omitted, continuation, contractPrimed, inlineToolSchemas = true } = options
+  const { omitted, continuation, inlineToolSchemas = true } = options
   const historyScope = continuation
     ? "The JSON below contains new messages for this ongoing client conversation. The preceding inputs, answers and completed tool calls in the same Antigravity conversation are part of the client's history. Use them when answering the latest request."
     : "The JSON below is the client's conversation history."
@@ -442,7 +450,7 @@ export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], o
     "A result too large for MCP arrives as meridian_client_result_file instead (with its bytes and lines): that exact path is a Meridian attachment. Read the entire file with view_file (read_file in agy 1.5), continuing until you have seen every line. If meridian_client_result_file_encoding is json, decode the file as a JSON block array. Otherwise use the exact file text. A meridian_client_followup_file holds followup JSON the same way.",
     "If an MCP result includes meridian_client_followup, it contains new user instructions received while the tool ran. Follow those instructions before choosing the next action; they are separate from the tool output.",
     request.max_tokens ? `The client requests at most ${request.max_tokens} output tokens. Keep the answer within that budget.` : "",
-    toolChoiceInstruction(request, contractPrimed, inlineToolSchemas),
+    toolChoiceInstruction(request, inlineToolSchemas),
     request.output_config?.format ? "Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n" + JSON.stringify(request.output_config.format.schema) : "",
     "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.",
     "Client system instructions:\n" + agSystemText(request),
@@ -474,27 +482,13 @@ export function agPromptByteLimit(env: Record<string, string | undefined> = proc
 function promptTooLong(bytes: number, limit: number): AntigravityError {
   return new AntigravityError(`prompt is too long: ${bytes} bytes > ${limit} maximum that Antigravity accepts without silently dropping the end of the conversation`)
 }
-const attachmentText = new WeakSet<object>()
-/** Records a text block Meridian rendered in place of a client attachment (image, document, media); returns it. */
-export function markAgAttachmentText<T extends AgBlock>(block: T): T {
-  attachmentText.add(block)
-  return block
-}
-/** A text block Meridian rendered in place of a client attachment. */
-export function isAgAttachmentText(block: AgBlock): boolean {
-  return attachmentText.has(block)
-}
-/** A synthetic [system] steering block converted from a client role:"system" message. */
-export function isSyntheticSteering(block: AgBlock): boolean {
-  return syntheticSteering.has(block)
-}
-/** Nonblank user-typed text: neither synthetic steering nor text rendered in place of an attachment. */
-export function isTypedUserText(block: AgBlock): block is Extract<AgBlock, { type: "text" }> {
-  return block.type === "text" && block.text.trim() !== "" && !syntheticSteering.has(block) && !attachmentText.has(block)
-}
 /** The newest user message with typed text: the client's current request. */
 export function latestTypedRequest(messages: AgMessage[]): number {
-  return messages.findLastIndex(message => message.role === "user" && blocks(message).some(isTypedUserText))
+  for (let at = messages.length - 1; at >= 0; at--) {
+    const { role, content } = messages[at]!
+    if (role === "user" && (typeof content === "string" ? content.trim() : content.some(b => b.type === "text" && b.text.trim() && !syntheticSteering.has(b)))) return at
+  }
+  return -1
 }
 /** Text with its middle replaced by a marker, or undefined when that would not make it shorter. */
 function omitMiddle(text: string, keep: number, min: number): string | undefined {
@@ -544,8 +538,8 @@ function omitIn(message: AgMessage, kind: OmitKind, keep: number, min: number, p
  * own text is never shrunk: when it alone does not fit, the request fails with a 400 prompt-too-long error. Under the
  * limit the prompt is unchanged.
  */
-export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: string[] = [], suffix = "", limit = agPromptByteLimit()): string {
-  const full = renderAgPrompt(request, nativeTools) + suffix
+export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: string[] = [], suffix = "", limit = agPromptByteLimit(), inlineToolSchemas = true): string {
+  const full = renderAgPrompt(request, nativeTools, { inlineToolSchemas }) + suffix
   if (!limit || Buffer.byteLength(full) <= limit) return full
   const current = latestTypedRequest(request.messages)
   const lastAssistant = request.messages.findLastIndex(m => m.role === "assistant"), lastUser = request.messages.findLastIndex(m => m.role === "user")
@@ -554,7 +548,7 @@ export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: strin
   const size = (message: AgMessage) => Buffer.byteLength(JSON.stringify(message))
   let messages = request.messages, changed = false
   let excess = Buffer.byteLength(full) - limit + Buffer.byteLength(AG_OMIT_NOTE) + 2
-  const render = () => renderAgPrompt({ ...request, messages }, nativeTools, { omitted: true }) + suffix
+  const render = () => renderAgPrompt({ ...request, messages }, nativeTools, { omitted: true, inlineToolSchemas }) + suffix
   const range = (from: number, to: number) => Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i)
   const phases: Array<{ at: number[]; kinds: readonly OmitKind[]; passes: readonly (readonly [number, number])[] }> = [
     { at: range(0, current), kinds: ["result", "use", "text"], passes: [[300, 2000], [0, 200]] },
@@ -589,8 +583,13 @@ export class AgEventQueue {
   private items: AgEvent[] = []
   private waiter?: (event: AgEvent) => void
   private failure?: Error
+  private observedOutput = false
+  get hasOutput(): boolean { return this.observedOutput }
+  observeOutput(): void { this.observedOutput = true }
+  finishResponse(): void { this.observedOutput = this.items.some(event => event.kind === "text" || event.kind === "tool") }
   push(event: AgEvent): void {
     if (this.failure) return
+    if (event.kind === "text" || event.kind === "tool") this.observeOutput()
     if (this.waiter) { const waiter = this.waiter; this.waiter = undefined; waiter(event) }
     else {
       if (this.items.length >= 8192) { this.fail(new Error("Antigravity event buffer exceeded")); return }

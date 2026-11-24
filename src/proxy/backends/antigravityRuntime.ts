@@ -8,21 +8,23 @@ import { agHookCommand, signalAgProcess } from "./antigravityProcess"
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { promisify } from "node:util"
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http"
-import { mkdtemp, mkdir, realpath, writeFile, readFile, rm } from "node:fs/promises"
+import { mkdtemp, mkdir, realpath, rename, writeFile, readFile, rm } from "node:fs/promises"
 import { unlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
-import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, renderAgPrompt, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
-import { AG_CONTRACT_PREFIX, AG_REQUEST_PREFIX, agHistoryLimits, assertAgStep, planAgHistory, planAgSplit } from "./antigravityHistory"
-import { AG_IMAGE_TOKENS, countAgImages, estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
+import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, blocks, latestTypedRequest, renderAgPrompt, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
+import { agHistoryLimits, planAgHistory } from "./antigravityHistory"
+import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
+import { AgStepBudgetError, assertAgStep, fitAgStep, fitsAgStep, type AgStepChange, type AgStepObserver } from "./antigravityStepBudget"
 import { renderAgColdTrim } from "./antigravityColdTrim"
 
 import { AgSchemaCompiler, agSchemaError, agUpstreamSchema } from "./antigravitySchema"
 import type { ValidateFunction } from "ajv"
 import { AgAttachments } from "./antigravityAttachments"
+import { AgPoolFailure } from "./antigravityProtocol"
 import type { AntigravityOptions } from "../types"
 type AgToolReply = AgResult & { clientMessages?: AgMessage[] }
 /**
@@ -34,6 +36,8 @@ export function agMcpInlineBytes(): number {
   const value = Number(process.env.MERIDIAN_AGY_MCP_INLINE_BYTES)
   return Number.isInteger(value) && value >= 1024 ? value : 8000
 }
+const AG_AGENT_SYSTEM_NOTE = "Supplied in full as your agent instructions."
+const AG_MAX_AGENT_SYSTEM_BYTES = 600_000
 
 export interface AgExchange {
   requestId: string; timestamp: number; durationMs: number; model: string; status: number; error?: string;
@@ -42,20 +46,18 @@ export interface AgExchange {
 const exchangeSchema = z.object({ conversationId: z.string().optional(), continuation: z.string().optional(), requestId: z.string(), timestamp: z.number(), durationMs: z.number(), model: z.string(), status: z.number(), error: z.string().optional(), inputTokens: z.number(), outputTokens: z.number(), cacheReadTokens: z.number() })
 const nativeSchema = z.object({ runId: z.string(), name: z.string(), state: z.string(), timestamp: z.number() })
 const quotaSchema = z.object({ command: z.object({ data: z.object({ groups: z.array(z.object({
-  name: z.string(), buckets: z.array(z.object({ id: z.string(), window: z.string(), remaining_fraction: z.number().min(0).max(1), reset_time: z.string() })),
+  name: z.string(), buckets: z.array(z.object({ id: z.string(), window: z.string(), remaining_fraction: z.number().min(0).max(1), reset_time: z.string().optional() })),
 })) }) }) })
-export interface AgQuota { fetchedAt?: number; error?: string; windows: Array<{ type: string; group: string; utilization: number; resetsAt: number }> }
+export interface AgQuota { fetchedAt?: number; error?: string; windows: Array<{ type: string; group: string; utilization: number; readonly resetsAt: number | null }> }
 const exec = promisify(execFile)
 const envelope = z.object({
   event: z.string(), conversation_id: z.string().optional(),
+  init: z.object({ agent: z.string().optional() }).optional(),
   step_update: z.object({ step_type: z.string().optional(), step_index: z.number().int().nonnegative().optional(), conversation_id: z.string().optional(), tool_name: z.string().optional(), state: z.string().optional(), text_delta: z.string().optional(), usage: z.object({ input_tokens: z.number().optional(), output_tokens: z.number().optional(), cache_read_tokens: z.number().optional() }).optional() }).optional(),
   result: z.object({ status: z.string(), conversation_id: z.string().optional(), error: z.string().optional(), denied_actions: z.array(z.unknown()).optional(), structured_output: z.unknown().optional() }).optional(),
 })
 const rpcSchema = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number()]).optional(), method: z.string(), params: z.record(z.string(), z.unknown()).optional() })
 const toolParams = z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) })
-
-const isPromptTooLong = (error: unknown): error is AntigravityError => error instanceof AntigravityError && error.message.startsWith("prompt is too long:")
-const stepsTokens = (steps: string[]) => steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0)
 
 function reply(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value))
@@ -88,11 +90,11 @@ export class AntigravityRun {
   private structuredText?: string
   private steps: string[] = []
   private stepIndex = 0
-  private finalStepImageTokens = 0
   private replayInputIndex?: number
   private replaySeenIndex = -1
   private replayFinalText = false
   private writtenTokens = 0
+  private readonly agentSystem: string
   private outputTokens = 0
   /** The latest reported call (input, cache reads and output, priming included) minus the writes it is credited with. */
   private reportedOffset?: number
@@ -103,11 +105,6 @@ export class AntigravityRun {
   private primingUsage = { input: 0, output: 0, cache: 0 }
   private get loadingHistory(): boolean { return this.stepIndex < this.steps.length - 1 }
   private get replayBlocksTools(): boolean { return this.steps.length > 1 && (this.loadingHistory || this.replayInputIndex === undefined) }
-  /** A contract or request loading step carries live client text, so a denied early tool attempt is tolerated instead of aborting. */
-  private get loadingLiveInput(): boolean {
-    const step = this.steps[this.stepIndex]
-    return this.loadingHistory && step !== undefined && (step.startsWith(AG_CONTRACT_PREFIX) || step.startsWith(AG_REQUEST_PREFIX))
-  }
   historyUsage(): { input: number; output: number; cache: number } {
     const usage = this.primingUsage
     this.primingUsage = { input: 0, output: 0, cache: 0 }
@@ -129,10 +126,9 @@ export class AntigravityRun {
   constructor(readonly runtime: AntigravityRuntime, readonly request: AgRequest, private readonly restored?: AgNativeSnapshot) {
     this.grammars = new AgGrammars(request, this.attachmentAbort.signal)
     this.continuation = restored ? "restored" : "new"
-    if (restored) {
-      this.conversationId = restored.conversationId
-      this.writtenTokens = estimateAgTokens({ ...request, messages: request.messages.slice(0, restored.count) }).input_tokens
-    }
+    this.agentSystem = agSystemText(request)
+    if (restored) this.conversationId = restored.conversationId
+    this.writtenTokens = restored ? estimateAgTokens({ ...request, messages: request.messages.slice(0, restored.count) }, { inlineToolSchemas: runtime.options.inlineToolSchemas }).input_tokens : estimateAgTextTokens(this.agentSystem)
     this.reusable = runtime.options.reuseConversations !== false && !request.output_config?.format && !request.stop_sequences?.length
     this.history = request.messages
     this.contract = contractKey(request)
@@ -143,83 +139,73 @@ export class AntigravityRun {
   private get promptSuffix(): string {
     return this.runtime.options.allowNativeBrowser ? "\nFor browser work, invoke_subagent with TypeName browser and Workspace inherit. Its chrome_devtools MCP tools are enabled; ordinary self agents may not have that browser tool catalog." : ""
   }
-  /** `images` counts client images in the planned messages before attachment rendering. */
-  private plan(request: AgRequest, images: number): string[] {
+  private framed(request: AgRequest): AgRequest {
+    return this.agentSystem ? { ...request, system: AG_AGENT_SYSTEM_NOTE } : request
+  }
+  private plan(request: AgRequest, observe: AgStepObserver): string[] {
     const { historyLimits: limits, promptBytes } = this.runtime
     const contextTokens = limits.contextBudget(request.model)
     const native = agNativeTools(this.runtime.options)
-    const maxTokens = Math.min(limits.stepTokens, contextTokens - (request.max_tokens ?? 8192) - 32)
-    if (maxTokens < 1) throw new AntigravityError("prompt is too long: output reserve exceeds the estimated context budget")
-    // Images are read later with view_file, so they consume context but not the step's own text limit.
-    const singleTokens = Math.min(maxTokens, contextTokens - (request.max_tokens ?? 8192) - 32 - images * AG_IMAGE_TOKENS)
-    const full = renderAgPrompt(request, native, { continuation: this.restored !== undefined, inlineToolSchemas: this.runtime.options.inlineToolSchemas }) + this.promptSuffix
-    const eligible = this.splitEligible(request)
+    const remaining = contextTokens - (request.max_tokens ?? 8192) - 32
+    if (remaining < 1) throw new AgStepBudgetError(0, "Output reserve exceeds the estimated Antigravity budget; reduce requested output")
+    const maxTokens = Math.min(limits.stepTokens, remaining - (this.restored ? 0 : this.writtenTokens))
+    if (maxTokens < 1) throw new AgStepBudgetError(Buffer.byteLength(this.agentSystem), "Antigravity client system instructions and output reserve exhaust the estimated context budget")
+    const limit = { bytes: promptBytes, tokens: maxTokens }
+    const render = (messages: AgMessage[]) => renderAgPrompt({ ...request, messages }, native, { continuation: this.restored !== undefined, inlineToolSchemas: this.runtime.options.inlineToolSchemas }) + this.promptSuffix
+    const full = render(request.messages)
+    if (fitsAgStep(full, limit)) {
+      if (this.restored) this.checkContext(full, request.max_tokens)
+      return [full]
+    }
     if (this.restored) {
+      const step = fitAgStep({ messages: request.messages, render, protect: latestTypedRequest(request.messages), limit, observe })?.prompt ?? assertAgStep(full, limit)
+      this.checkContext(step, request.max_tokens)
+      return [step]
+    }
+    if ((limits.chunked || this.agentSystem) && !request.output_config?.format &&
+      !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents) {
+      const changes: AgStepChange[] = []
       try {
-        assertAgStep(full, promptBytes, maxTokens)
-        this.checkContext(full, request.max_tokens, images * AG_IMAGE_TOKENS)
-        return [full]
+        const steps = planAgHistory(request, native, this.promptSuffix, limit.bytes, limits.maxSteps, limit.tokens, this.runtime.options.inlineToolSchemas, change => changes.push(change))
+        if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, this.writtenTokens) + (request.max_tokens ?? 8192) <= contextTokens) {
+          changes.forEach(observe)
+          return steps
+        }
       } catch (error) {
-        if (!eligible || !isPromptTooLong(error)) throw error
-        return this.admitSplit(request, maxTokens, images, true)
+        if (!(error instanceof AgStepBudgetError)) throw error
       }
     }
-    if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return [full]
-    if (limits.chunked && eligible && estimateAgTokens(request, { inlineToolSchemas: this.runtime.options.inlineToolSchemas }).input_tokens + (request.max_tokens ?? 8192) <= contextTokens) {
-      let steps: string[]
-      try {
-        steps = planAgHistory(request, native, this.promptSuffix, this.stepBytes, limits.maxSteps, maxTokens, this.runtime.options.inlineToolSchemas)
-      } catch (error) {
-        if (!isPromptTooLong(error)) throw error
-        try { return this.admitSplit(request, maxTokens, images) }
-        catch (splitError) { throw isPromptTooLong(splitError) ? error : splitError }
-      }
-      if (stepsTokens(steps) + images * AG_IMAGE_TOKENS + (request.max_tokens ?? 8192) <= contextTokens) return steps
-    }
-    try {
-      if (singleTokens < 1) throw new AntigravityError("prompt is too long: images exceed the estimated Antigravity context budget")
-      return [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens, inlineToolSchemas: this.runtime.options.inlineToolSchemas })]
-    } catch (error) {
-      if (!eligible || !isPromptTooLong(error)) throw error
-      return this.admitSplit(request, maxTokens, images)
-    }
-  }
-  private get stepBytes(): number {
-    const { historyLimits: limits, promptBytes } = this.runtime
-    return Math.min(promptBytes || limits.stepBytes, limits.stepBytes)
-  }
-  /** Split steps for a prepared request, admitted only when they and their images fit the remaining context budget. */
-  private admitSplit(request: AgRequest, tokenLimit: number, images: number, continuation = false): string[] {
-    const steps = planAgSplit(request, agNativeTools(this.runtime.options), this.promptSuffix, this.stepBytes, this.runtime.historyLimits.maxSteps, tokenLimit, continuation)
-    if (!this.contextFits(stepsTokens(steps) + images * AG_IMAGE_TOKENS, request.max_tokens)) throw new AntigravityError("prompt is too long: split input exceeds the estimated Antigravity context budget")
-    return steps
-  }
-  /** Structured output and native grants keep the single-input policy. */
-  private splitEligible(request: AgRequest): boolean {
-    return !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents
+    // Keep the existing cold-window policy when only the context reserve, not
+    // the input step limit, requires dropping old completed turns.
+    const fit = fitsAgStep(full, { bytes: limit.bytes, tokens: limits.stepTokens })
+      ? undefined
+      : fitAgStep({ messages: request.messages, render, protect: latestTypedRequest(request.messages), limit, observe })
+    if (fit) return [fit.prompt]
+    const trimmed = renderAgColdTrim(request, native, this.promptSuffix, { ...limit, estimateTokens: estimateAgTextTokens, inlineToolSchemas: this.runtime.options.inlineToolSchemas })
+    observe({ count: 1, before: Buffer.byteLength(full), after: Buffer.byteLength(trimmed) })
+    return [assertAgStep(trimmed, limit)]
   }
   private contextFits(next: number, output?: number): boolean {
     const local = this.writtenTokens + this.outputTokens
     const observed = this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset
     return Math.max(local, observed) + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
   }
-  private checkContext(prompt: string, output?: number, imageTokens = 0): void {
-    if (!this.contextFits(estimateAgTextTokens(prompt) + imageTokens, output)) throw new AntigravityError("prompt is too long: new input exceeds the estimated Antigravity context budget")
+  private checkContext(prompt: string, output?: number): void {
+    if (!this.contextFits(estimateAgTextTokens(prompt), output)) throw new AgStepBudgetError(Buffer.byteLength(prompt), "Antigravity cannot fit this input in the remaining budget; compact the conversation")
   }
   fitsContinuation(request: AgRequest): boolean {
-    const delta = { ...request, messages: request.messages.slice(this.history.length) }
+    const delta = { ...this.framed(request), messages: request.messages.slice(this.history.length) }
     return this.contextFits(estimateAgTokens(delta, { continuation: true, inlineToolSchemas: this.runtime.options.inlineToolSchemas }, agNativeTools(this.runtime.options), this.promptSuffix).input_tokens, request.max_tokens)
   }
-  private writeInput(prompt: string, imageTokens = 0): void {
-    this.writtenTokens += estimateAgTextTokens(prompt) + 32 + imageTokens
+  private writeInput(prompt: string): void {
+    this.writtenTokens += estimateAgTextTokens(prompt) + 32
     this.promptWrites = this.writtenTokens
     this.child!.stdin.write(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n")
   }
   private writeReplayStep(): void {
     const prompt = this.steps[this.stepIndex]!
-    const imageTokens = this.loadingHistory ? 0 : this.finalStepImageTokens
-    this.checkContext(prompt, this.request.max_tokens, imageTokens)
-    this.writeInput(prompt, imageTokens)
+    this.checkContext(prompt, this.request.max_tokens)
+    this.writeInput(prompt)
     if (!this.loadingHistory && !this.reusable) this.child!.stdin.end()
   }
   private acceptReplayFrame(event: z.infer<typeof envelope>): boolean {
@@ -258,24 +244,29 @@ export class AntigravityRun {
   private pauseModelTimer(): void {
     clearTimeout(this.timer)
   }
-  async start(): Promise<void> {
+  async start(observe: AgStepObserver): Promise<void> {
     this.beginTurn()
     try {
       await this.grammars.prepare()
       this.workspace = this.restored?.workspace ?? await realpath(await mkdtemp(this.runtime.nativeSessions ? join(this.runtime.nativeSessions.directory, "conversation-") : join(tmpdir(), "meridian-agy-")))
       this.runtime.nativeSessions?.register(this.workspace)
       await mkdir(join(this.workspace, ".agents"), { recursive: true })
+      const agent = this.agentSystem ? "meridian-" + createHash("sha256").update(this.agentSystem).digest("hex").slice(0, 16) : undefined
+      if (agent) {
+        const bytes = Buffer.byteLength(this.agentSystem)
+        if (bytes > AG_MAX_AGENT_SYSTEM_BYTES) throw new AgStepBudgetError(bytes, "Antigravity client system instructions are " + bytes + " bytes; the limit is " + AG_MAX_AGENT_SYSTEM_BYTES + " bytes")
+        const path = join(this.workspace, ".agents/agents", agent + ".md")
+        await mkdir(join(this.workspace, ".agents/agents"), { recursive: true })
+        await writeFile(path + ".tmp", `---\nname: ${agent}\ndescription: Meridian client instructions\nmainAgent: true\nsubagent: false\ninheritMcp: true\n---\n# ${agent}\n\n${this.agentSystem}\n`, { flag: "wx", mode: 0o600 })
+        await rename(path + ".tmp", path)
+      }
       const tools = [...this.request.tools, ...[parallelAgTool({ ...this.request, tool_choice: { type: "auto" } })].filter(tool => tool !== undefined)]
       this.attachments = new AgAttachments(this.workspace, this.attachmentAbort.signal)
-      const planned = this.request.messages.slice(this.restored?.count ?? 0)
-      const messages = await this.attachments.messages(planned)
-      const images = countAgImages(planned)
-      this.steps = this.plan({ ...this.request, messages }, images)
-      this.finalStepImageTokens = images * AG_IMAGE_TOKENS
+      const messages = await this.attachments.messages(this.request.messages.slice(this.restored?.count ?? 0))
+      this.steps = this.plan(this.framed({ ...this.request, messages }), observe)
       if (this.loadingHistory) await writeFile(join(this.workspace, "history-loading"), "", { mode: 0o600 })
       await writeFile(join(this.workspace, "policy-audit.jsonl"), "", { mode: 0o600 })
       const hookPath = join(this.workspace, "policy.cjs")
-      // Workspace contains bridge configuration and supplied attachment bytes only.
       // Permit client MCP dispatch, exact supplied image reads, or schema submission.
       await writeFile(hookPath, `let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{try{const p=JSON.parse(input);const t=p.toolCall;const a=t?.args;const fs=require('node:fs');const loading=fs.existsSync(${JSON.stringify(join(this.workspace, 'history-loading'))});const allowed=!loading&&((${agNativeAllowed.toString()})(t?.name,a,${JSON.stringify(agNativeTools(this.runtime.options))},${!!this.runtime.options.allowNativeBrowser},${!!this.runtime.options.allowNativeSubagents})||(t?.name==='call_mcp_tool'&&a?.ServerName==='meridian_client'&&${JSON.stringify(tools.map(t => t.name))}.includes(a?.ToolName))||(t?.name==='finish'&&${Boolean(this.request.output_config?.format)})||((t?.name==='view_file'||t?.name==='read_file')&&JSON.parse(fs.readFileSync(${JSON.stringify(join(this.workspace, 'attachment-paths.json'))},'utf8')).includes(t?.name==='read_file'?a?.Path:a?.AbsolutePath)));const audit=${JSON.stringify(join(this.workspace, 'policy-audit.jsonl'))};if(!fs.existsSync(audit)||fs.statSync(audit).size<65536)fs.appendFileSync(audit,JSON.stringify({name:t?.name,allowed,conversationId:p.conversationId})+'\\n',{mode:384});console.log(JSON.stringify({decision:allowed?'allow':'deny',reason:'Meridian restricts tools to client dispatch, supplied attachments, schema submission and operator-enabled native capabilities'}));}catch(e){console.log(JSON.stringify({decision:'deny',reason:'Invalid Meridian hook payload'}));}});`)
       await writeFile(join(this.workspace, ".agents/hooks.json"), JSON.stringify({ meridian_policy: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: agHookCommand(process.execPath, hookPath), timeout: 5 }] }] } }))
@@ -287,7 +278,7 @@ export class AntigravityRun {
         } } : {}),
       } }))
       if (this.stopped) { await this.cleanup(); return }
-      const args = [...(this.restored ? ["--conversation", this.restored.conversationId] : ["--new-project"]), "--add-dir", this.workspace, "--input-format", "stream-json", "--model", this.request.model, "--output-format", "stream-json", "--print-timeout", `${Math.ceil(this.runtime.turnMaxDurationMs / 1000)}s`, "--disable-slash-commands", "--sandbox"]
+      const args = [...(this.restored ? ["--conversation", this.restored.conversationId] : ["--new-project"]), "--add-dir", this.workspace, "--input-format", "stream-json", "--model", this.request.model, "--output-format", "stream-json", "--print-timeout", `${Math.ceil(this.runtime.turnMaxDurationMs / 1000)}s`, "--disable-slash-commands", "--sandbox", ...(agent ? ["--agent", agent] : [])]
       if (this.request.output_config?.format) {
         const schemaPath = join(this.workspace, "output-schema.json")
         await writeFile(schemaPath, JSON.stringify(agUpstreamSchema(this.request.output_config.format.schema)))
@@ -299,7 +290,8 @@ export class AntigravityRun {
       const child = this.child = spawn(this.runtime.executable, args, { cwd: this.workspace, env: this.runtime.childEnv, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true })
       if (child.pid) this.runtime.nativeSessions?.register(this.workspace, child.pid)
       child.stdin.on("error", error => this.abort(new AntigravityError(`Antigravity input failed: ${error.message}`, 502, "api_error")))
-      this.writeReplayStep()
+      let waitingForAgent = agent !== undefined
+      if (!waitingForAgent) this.writeReplayStep()
       let stderr = ""
       child.stderr.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-8192) })
       child.stdout.on("data", chunk => {
@@ -312,6 +304,11 @@ export class AntigravityRun {
         try {
           if (this.terminal) throw new Error("CLI emitted data after its terminal result")
           const event = envelope.parse(JSON.parse(line))
+          if (waitingForAgent && (event.event === "init" || event.step_update || event.result?.status === "SUCCESS")) {
+            if (event.event !== "init" || event.init?.agent !== agent) throw new Error("agy did not select the Meridian client agent")
+            waitingForAgent = false
+            this.writeReplayStep()
+          }
           if (event.event === "init" && event.conversation_id && !this.conversationId) this.conversationId = event.conversation_id
           if (this.steps.length > 1 && !this.acceptReplayFrame(event)) return
           const step = event.step_update
@@ -326,16 +323,15 @@ export class AntigravityRun {
             this.activitySinceReport = false
           }
           if (this.loadingHistory) {
-            if ((step?.step_type === "tool" || step?.step_type === "subagent") && !this.loadingLiveInput) throw new Error("Antigravity attempted an action while loading history")
+            if (step?.step_type === "tool" || step?.step_type === "subagent") throw new Error("Antigravity attempted an action while loading history")
             if (usage) {
               this.primingUsage.input += usage.input
               this.primingUsage.output += usage.output
               this.primingUsage.cache += usage.cache
             }
             if (event.event === "result" && event.result) {
-              const deniedEarly = this.loadingLiveInput && this.replayInputIndex !== undefined
-              if (event.result.status !== "SUCCESS" || event.result.error || (event.result.denied_actions?.length && !deniedEarly)) {
-                this.abort(classifyAgFailure(event.result.error || "Antigravity history loading failed"))
+              if (event.result.status !== "SUCCESS" || event.result.error || event.result.denied_actions?.length) {
+                this.abort(classifyAgFailure(event.result.error || "Antigravity history loading failed", !!event.result.error))
                 return
               }
               this.stepIndex++
@@ -353,7 +349,7 @@ export class AntigravityRun {
           if (event.event === "result" && event.result) {
             this.terminal = true
             if (event.result.status !== "SUCCESS" || event.result.error || event.result.denied_actions?.length) {
-              this.abort(classifyAgFailure(event.result.error || "Antigravity denied an action; client-owned tool policy or account permission prevented completion"))
+              this.abort(classifyAgFailure(event.result.error || "Antigravity denied an action; client-owned tool policy or account permission prevented completion", !!event.result.error))
             } else if (this.steps.length > 1 && !this.replayFinalText) {
               this.abort(new AntigravityError("Antigravity returned no final text after loading history", 502, "api_error"))
             } else if (this.pending.size) this.abort(new AntigravityError("Antigravity ended with unresolved client tools", 502, "api_error"))
@@ -363,6 +359,7 @@ export class AntigravityRun {
               const invalid = this.outputValidator && agSchemaError(this.outputValidator, event.result.structured_output)
               if (invalid) throw new Error("CLI structured_output did not satisfy the requested schema: " + invalid)
               this.structuredText = JSON.stringify(event.result.structured_output)
+              this.queue.observeOutput()
             }
             // The final reported call has read every accepted tool result.
             if (!this.stopped && !this.activitySinceReport && this.reportedOffset !== undefined) this.reportedOffset += this.promptWrites - this.writtenTokens
@@ -376,7 +373,7 @@ export class AntigravityRun {
               this.pendingTimer.unref()
             }
           }
-        } catch (error) { this.abort(isPromptTooLong(error) ? error : new AntigravityError(`Invalid Antigravity stream: ${String(error)}`, 502, "api_error")) }
+        } catch (error) { this.abort(error instanceof AgStepBudgetError ? error : new AntigravityError(`Invalid Antigravity stream: ${String(error)}`, 502, "api_error")) }
       })
       child.once("error", error => this.abort(new AntigravityError(`Cannot start agy: ${error.message}`, 503, "api_error")))
       child.once("close", (code, signal) => {
@@ -465,7 +462,7 @@ export class AntigravityRun {
       request.messages.slice(this.history.length).every(message => message.role === "user")
   }
   rememberCompleted(): void { this.completedSnapshot = true }
-  async resume(request: AgRequest, signal?: AbortSignal): Promise<void> {
+  async resume(request: AgRequest, observe: AgStepObserver, signal?: AbortSignal): Promise<void> {
     this.completedSnapshot = false
     this.latestUsage = undefined
     this.continuation = "live"
@@ -478,39 +475,21 @@ export class AntigravityRun {
     if (signal?.aborted) cancel()
     try {
       await this.runtime.verifyAccount()
-      const newMessages = request.messages.slice(this.history.length)
-      const images = countAgImages(newMessages)
-      const imageTokens = images * AG_IMAGE_TOKENS
-      const delta = await this.attachments!.messages(newMessages)
+      const delta = await this.attachments!.messages(request.messages.slice(this.history.length))
       if (this.stopped || signal?.aborted || this.runtime.draining) throw new AntigravityError("Native conversation is no longer available", 409)
       Object.assign(this.request, request)
       this.history = request.messages
       this.terminal = false; this.idle = false; this.outputBytes = 0
       this.steps = []; this.stepIndex = 0
-      const { historyLimits: limits, promptBytes } = this.runtime
-      let steps: string[]
-      try {
-        steps = [assertAgStep(renderAgPrompt({ ...request, messages: delta }, agNativeTools(this.runtime.options), { continuation: true }) + this.promptSuffix, promptBytes, limits.stepTokens)]
-      } catch (error) {
-        if (!this.splitEligible(request) || !isPromptTooLong(error)) throw error
-        steps = this.admitSplit({ ...request, messages: delta }, limits.stepTokens, images, true)
-      }
-      if (steps.length === 1) {
-        this.checkContext(steps[0]!, request.max_tokens, imageTokens)
-        this.writeInput(steps[0]!, imageTokens)
-      } else {
-        // Deliver through the cold multi-step machinery: tools stay denied until the final step's input marker.
-        await writeFile(join(this.workspace!, "history-loading"), "", { mode: 0o600 })
-        if (this.stopped) throw new AntigravityError("Native conversation is no longer available", 409)
-        this.steps = steps; this.stepIndex = 0
-        this.finalStepImageTokens = imageTokens
-        this.replayInputIndex = undefined; this.replayFinalText = false
-        this.writeReplayStep()
-      }
+      const limit = { bytes: this.runtime.promptBytes, tokens: this.runtime.historyLimits.stepTokens }
+      const render = (messages: AgMessage[]) => renderAgPrompt({ ...this.framed(request), messages }, agNativeTools(this.runtime.options), { continuation: true, inlineToolSchemas: this.runtime.options.inlineToolSchemas }) + this.promptSuffix
+      const prompt = fitAgStep({ messages: delta, render, protect: latestTypedRequest(delta), limit, observe })?.prompt ?? assertAgStep(render(delta), limit)
+      this.checkContext(prompt, request.max_tokens)
+      this.writeInput(prompt)
       this.runtime.reused++
     } catch (error) {
       // A rendered continuation over the budget retires the process; create() falls back to a fresh replay.
-      this.abort(error instanceof Error ? error : new Error(String(error)), isPromptTooLong(error) ? "reclaimed" : "failed")
+      this.abort(error instanceof Error ? error : new Error(String(error)), error instanceof AgStepBudgetError ? "reclaimed" : "failed")
       throw error
     } finally { signal?.removeEventListener("abort", cancel) }
   }
@@ -548,12 +527,10 @@ export class AntigravityRun {
     await new Promise(resolve => setTimeout(resolve, 25))
     return [first, ...this.queue.takeQueuedTools()]
   }
-  async accept(results: AgResult[], clientMessages: AgMessage[] = []): Promise<void> {
+  async accept(results: AgResult[], clientMessages: AgMessage[], observe: AgStepObserver): Promise<"accepted" | "replay"> {
     this.continuation = "tool-result"
     if (results.length !== this.delivered.length || results.some(result => !this.delivered.some(call => call.id === result.tool_use_id))) throw new AntigravityError("Tool results must match the entire delivered batch", 409)
-    const incoming: AgMessage[] = [{ role: "user", content: results }, ...clientMessages]
-    if (hasAgImages(incoming) && !this.runtime.options.allowToolBridge) throw new AntigravityError("Images require explicit MERIDIAN_AGY_ALLOW_TOOL_BRIDGE=1")
-    const imageTokens = countAgImages(incoming) * AG_IMAGE_TOKENS
+    if (hasAgImages([{ role: "user", content: results }, ...clientMessages]) && !this.runtime.options.allowToolBridge) throw new AntigravityError("Images require explicit MERIDIAN_AGY_ALLOW_TOOL_BRIDGE=1")
     this.resumeModelTimer()
     // Prepare the whole batch before resolving anything: malformed attachments
     // must never partially execute a continuation.
@@ -561,9 +538,20 @@ export class AntigravityRun {
     for (const result of results) prepared.push(await this.attachments!.toolResult(result))
     const messages = await this.attachments!.messages(clientMessages)
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
-    const batch = assertAgStep(JSON.stringify({ results: prepared, messages }), this.runtime.promptBytes, this.runtime.historyLimits.stepTokens)
-    this.checkContext(batch, this.request.max_tokens, imageTokens)
-    this.writtenTokens += estimateAgTextTokens(batch) + 32 + imageTokens
+    const batchMessages: AgMessage[] = [{ role: "user", content: prepared }, ...messages]
+    const render = ([first, ...followup]: AgMessage[]) => JSON.stringify({ results: first?.content, messages: followup })
+    const limit = { bytes: this.runtime.promptBytes, tokens: this.runtime.historyLimits.stepTokens }
+    const full = render(batchMessages)
+    // agy can spill large MCP replies into internal files outside the deny hook's
+    // allowlist. Replay completed client history before delivering any result.
+    if (!fitsAgStep(full, limit) && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents) return "replay"
+    const toolNames = new Map(this.delivered.map(call => [call.id, call.name]))
+    const fit = fitAgStep({ messages: batchMessages, render, protect: latestTypedRequest(batchMessages), limit, observe, toolNames })
+    const batch = fit?.prompt ?? assertAgStep(full, limit)
+    const wire = fit?.messages ?? batchMessages
+    const reduced = wire[0] ? blocks(wire[0]).filter(block => block.type === "tool_result") : []
+    this.checkContext(batch, this.request.max_tokens)
+    this.writtenTokens += estimateAgTextTokens(batch) + 32
     this.activitySinceReport = true
     clearTimeout(this.pendingTimer)
     this.delivered = []
@@ -573,8 +561,9 @@ export class AntigravityRun {
       this.pending.delete(result.tool_use_id)
       this.runtime.rememberConsumedTool(result.tool_use_id)
       this.runtime.toolOwners.delete(result.tool_use_id)
-      pending.resolve({ ...prepared[index]!, clientMessages: index === 0 ? messages : [] })
+      pending.resolve({ ...reduced[index]!, clientMessages: index === 0 ? wire.slice(1) : [] })
     }
+    return "accepted"
   }
   async stopAtSequence(): Promise<void> {
     this.abort(new AntigravityError("Client stop sequence reached", 499, "api_error"), "completed")
@@ -634,7 +623,7 @@ export class AntigravityRun {
 
 export class AntigravityRuntime {
   readonly historyLimits = agHistoryLimits()
-  readonly promptBytes = agPromptByteLimit()
+  readonly promptBytes = Math.min(agPromptByteLimit() || this.historyLimits.stepBytes, this.historyLimits.stepBytes)
   // Exited processes leave admission maps before asynchronous workspace cleanup.
   // Keep joining them before the backend closes the shared state database.
   readonly settling = new Set<Promise<void>>()
@@ -791,8 +780,11 @@ export class AntigravityRuntime {
         await this.verifyAccount()
         const result = await exec(this.executable, ["-p", "/usage", "--output-format", "json"], { env: this.childEnv, timeout: 20_000, maxBuffer: 1024 * 1024, signal: this.shutdown.signal })
         const groups = quotaSchema.parse(JSON.parse(result.stdout)).command.data.groups
-        const windows = groups.flatMap(group => group.buckets.map(bucket => ({ type: bucket.id, group: group.name, utilization: 1 - bucket.remaining_fraction, resetsAt: Date.parse(bucket.reset_time) })))
-        if (windows.some(window => !Number.isFinite(window.resetsAt))) throw new Error("CLI returned an invalid quota reset time")
+        const windows = groups.flatMap(group => group.buckets.map(bucket => {
+          const reset = bucket.reset_time === undefined ? null : Date.parse(bucket.reset_time)
+          return { type: bucket.id, group: group.name, utilization: 1 - bucket.remaining_fraction, resetsAt: reset === 0 ? null : reset }
+        }))
+        if (windows.some(window => window.resetsAt !== null && !Number.isFinite(window.resetsAt))) throw new Error("CLI returned an invalid quota reset time")
         this.quota = { fetchedAt: Date.now(), windows }
       } catch (error) { this.quota = { ...this.quota, error: error instanceof Error ? error.message : String(error) } }
       this.quotaCheckedAt = Date.now()
@@ -804,14 +796,14 @@ export class AntigravityRuntime {
   async verifyAccount(): Promise<void> {
     if (this.shutdown.signal.aborted) throw new AntigravityError("Antigravity is shutting down", 503, "api_error")
     const retryAfter = Math.ceil((this.accountRetryAt - Date.now()) / 1000)
-    if (retryAfter > 0) throw new AntigravityError(`Antigravity account checks are cooling down after a CLI failure; retry in ${retryAfter} seconds. No model request was sent.`, 503, "api_error", retryAfter)
+    if (retryAfter > 0) throw new AgPoolFailure("account_cooldown", `Antigravity account checks are cooling down after a CLI failure; retry in ${retryAfter} seconds. No model request was sent.`, retryAfter)
     this.verifying ??= this.verifyAccountOnce().catch(error => this.probeFailed(error)).finally(() => { this.verifying = undefined })
     return this.verifying
   }
   private probeFailed(error: unknown): never {
     if (error instanceof ProbeFailure && error.reason !== 'cancelled') {
       this.accountRetryAt = Date.now() + 5000
-      throw new AntigravityError(error.message + '; retry after 5 seconds. Check that agy --version, agy -p /config and agy models work in your terminal.', 503, "api_error", 5)
+      throw new AgPoolFailure("account_cooldown", error.message + '; retry after 5 seconds. Check that agy --version, agy -p /config and agy models work in your terminal.', 5)
     }
     throw error
   }
@@ -819,19 +811,33 @@ export class AntigravityRuntime {
     if (process.platform === "win32" && !this.options.allowUnverifiedWindows) throw new Error("Windows Antigravity transport is awaiting authenticated live verification; set antigravity.allowUnverifiedWindows only for the platform acceptance gate")
     const options = { env: this.childEnv, signal: this.shutdown.signal }
     this.cliVersion = (await readAgProbe(this.executable, "version", options)).trim()
-    // Validate the binary before asking it to inspect subscription configuration.
-    if (this.cliVersion !== "1.5.13" && this.cliVersion !== "1.5.15" && this.cliVersion !== "1.5.16") throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy 1.5.13, 1.5.15, and 1.5.16. Validate a CLI upgrade before updating the compatibility gate.`)
     const config = await readAgProbe(this.executable, "configuration", options)
     // agy 1.5.5 and 1.5.13 print the effective settings as a TSV block inside `response`,
     // replacing 1.2.7's command.data.config envelope. An explicit `false` credits
     // row is required: a missing or malformed row is indeterminate, not verified disabled.
-    const envelope = z.object({ status: z.string(), response: z.string() }).parse(JSON.parse(config))
-    if (envelope.status !== "SUCCESS") throw new Error(`Antigravity subscription configuration check returned status "${envelope.status}"; configure agy first`)
-    const settings = new Map(envelope.response.split("\n").filter(line => line.includes("\t")).map(line => [line.slice(0, line.indexOf("\t")), line.slice(line.indexOf("\t") + 1)] as const))
-    const setting = (key: string): string | undefined => settings.get(key)
-    const customModels = setting("customModelsConfig")?.trim() ?? ""
-    if (customModels && customModels !== "{}") throw new Error("Antigravity custom model providers must be disabled for subscription-only access")
-    if (setting("modelProvider")?.trim() || setting("gcp")?.trim() || setting("useG1Credits") !== "false") throw new Error("Antigravity requires default account authentication with paid overage credits disabled; configure agy first")
+    let parsed: unknown
+    try { parsed = JSON.parse(config) } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      throw new Error("Expected JSON from agy -p /config --output-format json")
+    }
+    const envelope = z.object({ status: z.string(), response: z.string() }).safeParse(parsed)
+    if (!envelope.success) throw new Error("Expected agy /config JSON with a status and TSV response")
+    if (envelope.data.status !== "SUCCESS") throw new Error("Antigravity subscription configuration check did not succeed; configure agy first")
+    const required = ["customModelsConfig", "modelProvider", "gcp", "useG1Credits"]
+    const settings = new Map<string, string>()
+    for (const row of envelope.data.response.split("\n")) {
+      const tab = row.indexOf("\t")
+      if (tab < 0) continue
+      const key = row.slice(0, tab)
+      if (!required.includes(key)) continue
+      if (settings.has(key)) throw new Error("Antigravity /config has duplicate " + key + " rows; check the CLI configuration output")
+      settings.set(key, row.slice(tab + 1))
+    }
+    for (const key of required) {
+      if (!settings.has(key)) throw new Error("Antigravity /config is missing " + key + "; check the CLI configuration output")
+    }
+    if (settings.get("customModelsConfig") !== "") throw new Error("Antigravity custom model providers must be disabled for subscription-only access")
+    if (settings.get("modelProvider") !== "" || settings.get("gcp") !== "" || settings.get("useG1Credits") !== "false") throw new Error("Antigravity requires default account authentication with paid overage credits disabled; configure agy first")
   }
   async availableModels(): Promise<string[]> {
     if (Date.now() - this.checkedAt < 60_000) return this.models
@@ -868,18 +874,18 @@ export class AntigravityRuntime {
     })().catch(error => { this.initialization = undefined; throw error })
     return this.initialization
   }
-  async create(request: AgRequest, signal?: AbortSignal): Promise<AntigravityRun> {
+  async create(request: AgRequest, signal?: AbortSignal, observe: AgStepObserver = () => undefined, forceFresh = false): Promise<AntigravityRun> {
     if (this.draining) throw new AntigravityError("Antigravity is shutting down", 503, "api_error")
     if (((request.tools.length && request.tool_choice?.type !== "none") || hasAgImages(request.messages)) && !this.options.allowToolBridge) throw new AntigravityError("Client tools and images require explicit MERIDIAN_AGY_ALLOW_TOOL_BRIDGE=1; see the Antigravity guide")
-    const reusable = [...this.runs.values()].find(run => run.matches(request))
+    const reusable = forceFresh ? undefined : [...this.runs.values()].find(run => run.matches(request))
     if (reusable?.fitsContinuation(request)) {
-      try { await reusable.resume(request, signal); return reusable }
-      catch (error) { if (!isPromptTooLong(error)) throw error }
+      try { await reusable.resume(request, observe, signal); return reusable }
+      catch (error) { if (!(error instanceof AgStepBudgetError)) throw error }
     }
     const reclaim = reusable ?? (this.runs.size + this.preparing >= this.maxConcurrent
       ? [...this.runs.values()].find(run => run.reclaimable) : undefined
     )
-    if (this.runs.size + this.preparing >= this.maxConcurrent && !reclaim) throw new AntigravityError("Antigravity process capacity is full with active requests", 429, "rate_limit_error", 5)
+    if (this.runs.size + this.preparing >= this.maxConcurrent && !reclaim) throw new AgPoolFailure("capacity", "Antigravity process capacity is full with active requests", 5)
     // Reserve admission and claim the idle process synchronously, before waiting
     // for exit. Concurrent admissions cannot reclaim the same process or exceed capacity.
     this.preparing++
@@ -895,13 +901,13 @@ export class AntigravityRuntime {
       if (!(await this.availableModels()).includes(request.model)) throw new AntigravityError("Unknown Antigravity model; use GET /v1/models for account model slugs")
       if (this.draining) throw new AntigravityError("Antigravity is shutting down", 503, "api_error")
       if (signal?.aborted) throw new AntigravityError("Request cancelled", 499, "api_error")
-      const restored = !reusable && estimateAgTokens(request, { inlineToolSchemas: this.runtime.options.inlineToolSchemas }).input_tokens + (request.max_tokens ?? 8192) + 32 <= this.historyLimits.contextBudget(request.model) ? this.nativeSessions?.claim(request) : undefined
+      const restored = !forceFresh && !reusable && estimateAgTokens(request, { inlineToolSchemas: this.options.inlineToolSchemas }).input_tokens + (request.max_tokens ?? 8192) + 32 <= this.historyLimits.contextBudget(request.model) ? this.nativeSessions?.claim(request) : undefined
       const run = new AntigravityRun(this, request, restored)
       if (restored) this.restored++
       this.runs.set(run.id, run)
       const cancel = () => run.abort(new AntigravityError("Request cancelled", 499, "api_error"))
       signal?.addEventListener("abort", cancel, { once: true })
-      try { await run.start() } finally { signal?.removeEventListener("abort", cancel) }
+      try { await run.start(observe) } finally { signal?.removeEventListener("abort", cancel) }
       return run
     } finally { this.preparing-- }
   }

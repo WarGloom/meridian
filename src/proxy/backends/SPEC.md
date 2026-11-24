@@ -169,6 +169,21 @@ rendered continuation is checked again before Meridian writes it. When either
 check finds that a continuation would exceed the budget, retire the cached
 process and start a bounded fresh replay in the same request. Do not partially
 resolve an oversized client tool batch.
+The 180,000-byte default applies to cold replay, warm input and live tool
+results. An oversized newest typed instruction fails with a non-retryable 400
+before changing the conversation. If a later request includes it in history,
+keep its head and tail and mark the omitted bytes. Reduce tool result text
+largest-first, only until the frame fits. The marker includes the tool name,
+call ID, original UTF-8 bytes and omitted UTF-8 bytes. Retain result IDs,
+pairing, and non-text blocks; do not change the client history used for replay
+identity. For an over-budget live batch without native tool grants, close the
+pending process before delivering results and replay the completed batch in a
+bounded stdin step. When native tools are granted, reduce the batch in place
+instead of replaying potential side effects. Accepted live results, including
+those reduced to fit the step budget, still use the separate MCP inline limit
+and the allow-listed file delivery above. Emit one count-and-byte summary per request that reduces or rejects
+input, never the payload.
+
 
 `gpt-oss-120b-medium` uses a context budget of 120,000 estimated tokens
 because agy reports a 131,072-token window. Other model IDs retain the

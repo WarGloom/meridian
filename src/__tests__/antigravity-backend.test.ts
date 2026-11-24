@@ -584,7 +584,8 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     // Structured output keeps the single-input policy, so the default split does not apply.
     const response = await send({ ...initial("a".repeat(200000)), tools: [], output_config: { format: { type: "json_schema", schema: { type: "object" } } } })
     expect(response.status).toBe(400)
-    expect(JSON.stringify(await response.json())).toMatch(/prompt is too long/)
+    expect(response.headers.get("x-should-retry")).toBe("false")
+    expect(await response.json()).toMatchObject({ error: { type: "invalid_request_error", message: expect.stringMatching(/Shorten.*file.*reference/) } })
   })
   it("shrinks an old tool result of a replayed history to fit agy's input limit and keeps the newest result intact", async () => {
     const { send } = fixture()
