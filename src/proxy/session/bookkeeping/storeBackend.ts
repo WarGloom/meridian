@@ -4,7 +4,7 @@ import type { ProfileCopyPruneOptions } from "./profileCopies"
 import type {
   SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityRecoveryStateLookupResult,
   PriorityAttemptTurn, PriorityAttemptClaim,
-  SharedSessionAndPriorityAssignmentOptions, SharedSessionAndPriorityAssignmentResult,
+  PriorityPublicationOptions, SharedSessionAndPriorityAssignmentResult,
   FinalizeSharedSessionAndPriorityAssignmentOptions, RollbackSharedSessionAndPriorityAssignmentOptions,
   RecoverPriorityPublicationRollbackOptions,
   RollbackSharedSessionAndPriorityAssignmentResult, SessionRecoveryInfo, StoreSessionArguments,
@@ -28,7 +28,7 @@ export interface SessionStoreBackend {
   }): PriorityAttemptClaim | false
   releasePriorityAttempt(directory: string, route: string, token: string): boolean
   blockPriorityAttempt(directory: string, route: string, token: string): boolean
-  storeSharedSessionAndPriorityAssignment(directory: string, options: SharedSessionAndPriorityAssignmentOptions):
+  storeSharedSessionAndPriorityAssignment(directory: string, options: PriorityPublicationOptions):
     SharedSessionAndPriorityAssignmentResult | false
   finalizeSharedSessionAndPriorityAssignment(directory: string,
     options: FinalizeSharedSessionAndPriorityAssignmentOptions): boolean

@@ -4,6 +4,7 @@ import { lookupPriorityAssignmentResult, lookupPriorityRecoveryState } from "./s
 import { readSessionStoreSnapshot, readSessionStoreGenerationSnapshot, readSessionTranscriptPins,
   lookupSessionRecovery, listStoredSessions } from "./storeMaintenanceSql"
 import { storeSharedSession } from "./storeWriteSql"
+import { isAgyAssignmentKey } from "./legacyCodec"
 import { claimPriorityAttempt, releasePriorityAttempt, blockPriorityAttempt } from "./storeAttemptsSql"
 import { storeSharedSessionAndPriorityAssignment } from "./storePublicationSql"
 import { finalizeSharedSessionAndPriorityAssignment, rollbackSharedSessionAndPriorityAssignment,
@@ -16,7 +17,8 @@ export const sqliteSessionStoreBackend: SessionStoreBackend = {
   lookupSharedSessionResult, lookupSharedSessionByClaudeIdResult, lookupPriorityAssignmentResult,
   lookupPriorityRecoveryState,
   readSessionStoreSnapshot, readSessionStoreGenerationSnapshot, readSessionTranscriptPins,
-  lookupSessionRecovery, listStoredSessions, storeSharedSession,
+  lookupSessionRecovery, listStoredSessions,
+  storeSharedSession: (directory, ...args) => isAgyAssignmentKey(args[0]) ? false : storeSharedSession(directory, ...args),
   claimPriorityAttempt, releasePriorityAttempt, blockPriorityAttempt,
   storeSharedSessionAndPriorityAssignment, finalizeSharedSessionAndPriorityAssignment,
   rollbackSharedSessionAndPriorityAssignment, recoverPriorityPublicationRollback,
