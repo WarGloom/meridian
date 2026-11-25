@@ -62,6 +62,24 @@ provider service*; public routes and headers are in
 [`api-contract`](../../../.agents/references/api-contract.md); feature status in
 `docs/antigravity-support.md`.
 
+### Participation in the Claude priority pool
+
+The combined listener uses a private attempt API on the same backend instance.
+It verifies the signed-in account and exact catalog slug before generation.
+Native grants make the candidate ineligible. Existing agy client-tool grants
+and durable state are required for pooled tool work. An internal namespace
+separates its sessions and recovery scope from mounted Antigravity routes.
+
+Effort selects the Google-hosted Claude slug only. It never supplies the CLI
+effort flag. Absent effort selects the listed high variant as Meridian policy.
+The client response keeps the requested Claude ID. The attempt commits before
+any real output and joins failed runs before the dispatcher considers failover.
+The existing completed-answer budget also saves first tool batches without a
+client request ID. Exact paired history can recover the saved owner after a
+restart; it cannot re-execute the tool. Missing proof fails closed.
+The consumed-result guard also covers results followed by a separate user
+message in the same continuation. Changing that message cannot replay the batch.
+
 ## Completed-history recovery
 
 This deliberately relaxes #1074's rule that a changed delivered history/batch
@@ -128,10 +146,10 @@ exceed the budget, retire the cached process and start a bounded fresh replay. D
 resolve an oversized client tool batch.
 The 180,000-byte default applies to cold replay, warm input and live tool
 results. An oversized newest typed instruction fails with a non-retryable 400
-before changing the conversation. If a later request includes it in history,
-keep its head and tail and mark the omitted bytes. Reduce tool result text
-largest-first, only until the frame fits. The marker includes the tool name,
-call ID, original UTF-8 bytes and omitted UTF-8 bytes. Retain result IDs,
+before changing the conversation. If that message needs reduction as part of
+a later request's history, keep its head and tail and mark the omitted bytes.
+Reduce tool result text largest-first, only until the frame fits. The marker
+includes the tool name, call ID, original UTF-8 bytes and omitted UTF-8 bytes. Retain result IDs,
 pairing, and non-text blocks; do not change the client history used for replay
 identity. For an over-budget live batch without native tool grants, close the
 pending process before delivering results and replay the completed batch in a
@@ -141,82 +159,25 @@ those reduced to fit the step budget, still use the separate MCP inline limit
 and the allow-listed file delivery above. Emit one count-and-byte summary per request that reduces or rejects
 input, never the payload.
 
+Each CLI process receives non-empty top-level client system text once, as a
+workspace custom agent: `.agents/agents/meridian-<sha256 prefix>.md`. Meridian
+writes the file atomically before spawn and selects it with `--agent` and
+`--add-dir`. The CLI must confirm the agent in its init event before Meridian
+sends any input. Cold and warm input steps keep the conversation and bridge
+instructions but do not repeat the client system text. The estimated context
+budget still counts the system text. The execution contract binds that text:
+a change starts a fresh process, while an exact native restore recreates the
+same agent in its claimed workspace. Agent files follow the workspace cleanup
+and retention rules and are not on the file-read allowlist. Non-empty system
+text over 600,000 UTF-8 bytes returns a non-retryable 400. This is Meridian's
+bound, not a measured CLI limit. Requests without system text render as before.
 
 `gpt-oss-120b-medium` uses a context budget of 120,000 estimated tokens
 because agy reports a 131,072-token window. Other model IDs retain the
 480,000-token default. An explicit startup override applies across model
 IDs.
 
-Cold replay defaults to one bounded input. It retains the latest user request
-and intact retained tool pairs, using middle omission and, when necessary,
-dropping older completed units. The operator can opt into multi-step history
-loading. This experimental path submits complete historical units, denies
-actions during priming, requires a new indexed input marker for each step and
-does not expose priming text or usage as the final answer. Structured output
-and native capability grants use the single-input policy. Priming failures do
-not retry automatically; a normally completed priming step need not emit a
-visible acknowledgement. The final input carries, in conversation order, the
-newest unit, every complete unit that contains synthetic steering, and, when
-the newest unit has no typed goal, the unit with the latest typed user goal if
-the newest unit carries tool results or attachment-rendered text or no plain
-assistant answer (nonblank text without a tool call) has followed that goal. Steering is never packed into a history loading
-step. Attachment-rendered reference text (images, documents, media) is not a
-typed goal.
-
-agy silently truncates one input step, so raising the per-step guards is not a
-fix for a newest unit or client contract that cannot fit one step. When the
-single-input plan and cold trim end in `prompt is too long`, an eligible
-request uses a default lossless split (`planAgSplit`). With opt-in chunking, a
-chunked plan that fails tries the split next; if the split also fails, the
-chunked error is returned and cold trim does not run. New
-conversations plan the full request, restored processes and warm resumes plan
-only their delta with continuation wording, in the same live process. Steps run
-in the order contract, history, current-request parts, final. Complete
-historical units are primed as in opt-in chunking. Then, only until the final
-step fits, the largest remaining component moves into labeled earlier steps:
-the tool definitions (whole definitions per step, a single oversized
-definition as indexed text fragments, with the parallel batch tool), the
-client system text, or a current user text block (typed or
-attachment-rendered), split raw at code-point boundaries. Synthetic steering
-blocks from client `system`-role messages are not the typed goal
-(`latestTypedRequest`, also used by cold trim); every unit that contains them
-stays whole and verbatim in the final step, even when it precedes the goal. The
-final step references the primed contract instead of inlining it
-(`contractPrimed` render option) and replaces each primed text with its marker
-naming the parts, between a head and tail of 1000, then 250, then 0
-characters. Every contract and request loading step ends with an end-of-part
-reminder (`AG_PART_END`: do not act, call no tools, reply ACK), counted in its
-size; when such steps exist, the final step says loading is complete, that an
-earlier denial was only because the request was still loading, and, last so it
-governs, to follow the tool permissions and tool choice for this response. Those
-steps carry live client text, so the model can attempt a tool early: the
-history-loading hook still denies it and nothing executes before the final
-step, but the run tolerates that tool frame and a successful result listing
-the denial, and moves to the next step. During a history loading step any
-attempt still aborts, and any priming result with a non-success status or an
-error aborts. Each anchor tier is planned from scratch: when the final step still
-does not fit after every candidate has moved, or the parts exceed the step cap,
-planning restarts with nothing primed at the next smaller tier, and only a
-failure at the 0-character tier is returned (the step-cap error when the cap
-caused it, otherwise the final-step size error). A restored process tries the
-single step first and plans the split when that step or its context check
-fails. Tool calls, tool results and system steering are never split, so a
-newest unit whose results alone exceed a step, steering that alone keeps the
-final step too large, and pending tool-result batches still return 400; the
-error's size breakdown adds a steering entry when the final step carries
-steering. Cold trim never starts past a complete unit that carries steering
-after the current typed request: when keeping it does not fit, cold trim fails
-with `prompt is too long` and the request goes to the split. Structured output and native capability grants are not
-eligible. The plan checks every serialized step, the existing
-`MERIDIAN_AGY_HISTORY_MAX_STEPS` cap and the estimated context budget, with the
-per-image surcharge of the planned messages (also applied to an opt-in chunked
-plan), before any input is written; its errors give sanitized component sizes.
-The single-input admissions (the unsplit request, cold trim and a restored
-single step) reserve the same surcharge from the context budget, not from the
-per-step text limit, because agy reads images later through `view_file`. Single-step
-requests render byte-identically.
-The final rendered step and client tool-result batch both retain this surcharge
-in the running context estimate, including for later turns on the same process.
+Cold replay uses one input when it fits. The runtime limit is the lower of the prompt limit and history-step limit: 180,000 UTF-8 bytes by default, with a 190,000-byte ceiling. On overflow, a request with a workspace agent tries bounded multi-step replay before single-step trimming. If the replay plan exceeds the step count or context budget, Meridian uses single-step trimming instead. Set `MERIDIAN_AGY_CHUNKED_HISTORY=1` to enable the same path without an agent. Structured output and native capabilities still use the single-input policy. Single-step trimming retains the latest user request and intact tool pairs, using middle omission or dropping older completed units when necessary. Multi-step replay sends complete historical units, denies actions during priming, and requires a new indexed input marker for each step. It does not expose priming text or usage as the final answer. Priming failures do not retry automatically; a completed priming step need not emit a visible acknowledgement. When the newest unit is a tool batch, the final input also carries the latest typed user goal in its own complete unit. A newest unit, tool-result batch, or client contract that cannot fit remains an explicit 400 `prompt is too long`; Meridian does not answer from a partial request.
 
 ## Request normalization
 
