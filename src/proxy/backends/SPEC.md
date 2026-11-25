@@ -76,6 +76,14 @@ provider service*; public routes and headers are in
 
 Private libsql state prefers a rollback journal (`journal_mode = DELETE`) to avoid the bundled SQLite engine's [WAL-reset bug](https://sqlite.org/wal.html#walresetbug). Opening the state converts an inactive WAL database in place. Only `SQLITE_BUSY` from the mode switch defers conversion to a later open; other failures reject initialization. The separate single-owner guard is unchanged, so a second Meridian service still cannot open the same `statePath`.
 
+### Quota reset times
+
+A bucket in `agy /usage` may omit `reset_time`. Meridian keeps the bucket and
+its utilization and reports `resetsAt: null` (unknown). A supplied reset time
+must be a parseable date; malformed values still fail the quota refresh.
+All other required fields stay required. Quota snapshots do not drive pool
+cooldowns.
+
 ### Participation in the Claude priority pool
 
 The combined listener uses a private attempt API on the same backend instance.
