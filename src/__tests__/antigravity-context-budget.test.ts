@@ -5,9 +5,8 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { createAntigravityServer } from "../proxy/backends/antigravity"
-import { blocks, parseAgRequest, type AgMessage } from "../proxy/backends/antigravityProtocol"
+import { blocks, parseAgRequest, renderAgPrompt, type AgMessage } from "../proxy/backends/antigravityProtocol"
 import { estimateAgTextTokens, estimateAgTokens } from "../proxy/backends/antigravityTokens"
-import { AG_PART_END, AG_REQUEST_PREFIX } from "../proxy/backends/antigravityHistory"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { agNativeTools } from "../proxy/backends/antigravityNative"
 
@@ -16,13 +15,11 @@ const cleanup: (() => Promise<void>)[] = []
 const saved = { ...process.env }
 afterEach(async () => {
   for (const stop of cleanup.splice(0)) await stop()
-  for (const key of Object.keys(process.env)) if (key.startsWith("MERIDIAN_AGY_")) {
+  for (const key of new Set([...Object.keys(process.env), ...Object.keys(saved)])) if (key.startsWith("MERIDIAN_AGY_")) {
     if (saved[key] === undefined) delete process.env[key]
     else process.env[key] = saved[key]
   }
 })
-const budgetImage = { type: "image", source: { type: "base64", media_type: "image/png",
-  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1sAAAAASUVORK5CYII=" } } as const
 const tools = [{ name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } } } }]
 const text = (content: string): AgMessage => ({ role: "user", content })
 const assistant = (content: string): AgMessage => ({ role: "assistant", content })
@@ -49,16 +46,34 @@ async function fixture(priming?: string, persist = false, inlineToolSchemas = tr
   if (priming) runtime.childEnv.AGY_FIXTURE_CONTEXT_PRIMING = priming
   const backend = createAntigravityServer({ ...DEFAULT_PROXY_CONFIG, backend: "antigravity" }, runtime)
   cleanup.push(backend.closeBackend, () => rm(directory, { recursive: true, force: true }))
-  const send = (messages: unknown[], overrides: object = {}) => backend.app.fetch(new Request("http://local/v1/messages", {
+  const send = (messages: AgMessage[], overrides: object = {}) => backend.app.fetch(new Request("http://local/v1/messages", {
     method: "POST", body: JSON.stringify({ model: "fixture-model", tools, max_tokens: 128, messages, ...overrides }),
   }))
-  const steps = async (): Promise<{ pid: number; prompt: string }[]> =>
+  const steps = async (): Promise<{ pid: number; prompt: string; agent?: string }[]> =>
     (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line))
   return { send, steps, runtime }
 }
 
 describe("Antigravity context budgeting", () => {
-  it("defaults to one bounded cold input with the newest request and intact tool pairs", async () => {
+  it("submits large catalog-backed inputs on cold and warm turns", async () => {
+    const { send, steps } = await fixture(undefined, false, false)
+    const overrides = { system: "s".repeat(151_000), tools: [{ name: "lookup", input_schema: { type: "object", properties: { key: { type: "string", description: "d".repeat(76_000) } } } }] }
+    const first = [text("SKIP_TOOLS first")]
+    const response = await send(first, overrides)
+    expect(response.status).toBe(200)
+    const answer = await response.json() as { content: { text: string }[] }
+    const next = await send([...first, assistant(answer.content[0]!.text), text("SKIP_TOOLS second")], overrides)
+    expect(next.status).toBe(200)
+    const frames = await steps()
+    expect(frames).toHaveLength(2)
+    expect(frames[1]!.pid).toBe(frames[0]!.pid)
+    for (const frame of frames) {
+      expect(Buffer.byteLength(frame.prompt)).toBeLessThanOrEqual(190_000)
+      expect(frame.prompt).not.toContain("d".repeat(100))
+      expect(frame.prompt).toContain('"lookup"')
+    }
+  })
+  it("defaults to one bounded cold input with intact tool pairs when there is no system text", async () => {
     const { send, steps } = await fixture()
     const result = await send([text("EARLIEST"), ...historicalPairs(48, "\u6f22".repeat(1700)), assistant("Done"), text("SKIP_TOOLS CURRENT_TAIL")])
     expect(result.status).toBe(200)
@@ -109,7 +124,7 @@ describe("Antigravity context budgeting", () => {
     expect(unpack(frames[6]!.prompt)).toEqual([{ role: "user", content: [{ type: "text", text: "SKIP_TOOLS tiny continuation" }] }])
   })
 
-  it("only loads cold history in multiple steps when explicitly enabled", async () => {
+  it("allows opt-in multi-step cold replay without system text", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     const { send, steps, runtime } = await fixture()
     const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), assistant("Done"), text("SKIP_TOOLS CURRENT_TAIL")])
@@ -129,6 +144,20 @@ describe("Antigravity context budgeting", () => {
     expect(runtime.requests[0]!.inputTokens).toBe(120 + 100 * (frames.length - 1))
   })
 
+  it("retains the complete newest request when the history step cap requires trimming", async () => {
+    process.env.MERIDIAN_AGY_HISTORY_MAX_STEPS = "1"
+    const { send, steps } = await fixture()
+    const newest = text("SKIP_TOOLS newest " + "n".repeat(40_000) + " intact tail")
+    const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24_000)), assistant("Done"), newest], { system: "Client instructions" })
+    expect(result.status).toBe(200)
+    const frames = await steps()
+    expect(frames).toHaveLength(1)
+    expect(frames[0]?.agent).toEndWith("Client instructions\n")
+    const messages = unpack(frames[0]!.prompt)
+    expect(messages.at(-1)).toEqual({ ...newest, content: blocks(newest) })
+    expectPairs(messages)
+  })
+
   it("carries the current goal and the latest tool batch into the final input", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     const { send, steps } = await fixture("silent")
@@ -143,134 +172,87 @@ describe("Antigravity context budgeting", () => {
     expectPairs(final)
   })
 
-  it("keeps the chunked-history error instead of trimming when neither chunking nor the split fits", async () => {
+  it("delivers large system text once as agent instructions so a large newest message fits unreduced", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
-    process.env.MERIDIAN_AGY_HISTORY_MAX_STEPS = "2"
-    const { send, steps } = await fixture()
-    const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), assistant("Done"), text("SKIP_TOOLS CURRENT_TAIL")])
-    expect(result.status).toBe(400)
-    expect(await result.text()).toContain("cold history replay exceeds 2 input steps")
+    const { send, steps } = await fixture(undefined, false, false)
+    const system = "SYSTEM_HEAD " + "s".repeat(150_000) + " SYSTEM_TAIL"
+    const completion = "SKIP_TOOLS COMPLETION_HEAD " + "c".repeat(40_000) + " COMPLETION_TAIL"
+    const result = await send([text("EARLIEST"), ...historicalPairs(6, "x".repeat(24000)), assistant("Done"), text(completion)], { system })
+    expect(result.status).toBe(200)
+    const frames = await steps()
+    expect(frames).toHaveLength(2)
+    expect(new Set(frames.map(frame => frame.pid)).size).toBe(1)
+    for (const frame of frames) {
+      expect(Buffer.byteLength(frame.prompt)).toBeLessThanOrEqual(180000)
+      expect(frame.prompt).not.toContain("SYSTEM_HEAD")
+      expect(frame.agent).toEndWith("\n\n" + system + "\n")
+    }
+    expect(unpack(frames.at(-1)!.prompt)).toEqual([{ role: "user", content: [{ type: "text", text: completion }] }])
+  })
+
+  it("preserves a historical report verbatim in default cold replay after a system change", async () => {
+    delete process.env.MERIDIAN_AGY_CHUNKED_HISTORY
+    const { send, steps } = await fixture(undefined, false, false)
+    const prior = [text("SKIP_TOOLS gather evidence"), ...historicalPairs(6, "r".repeat(24_000)), text("Wait for the report")]
+    const first = await send(prior, { system: "Prior instructions" })
+    expect(first.status).toBe(200)
+    expect(await first.json()).toMatchObject({ content: [{ type: "text", text: "READY" }] })
+
+    const report = '<background-result kind="subagent" state="completed">\n' + "c".repeat(40_000) + "\n</background-result>"
+    const newest = text("SKIP_TOOLS reconcile the report with the six tool results")
+    const messages = [...prior, assistant("READY"), text(report), newest]
+    const system = "Updated instructions\n" + "s".repeat(149_000) + "\nLast instruction: résumé."
+    const result = await send(messages, { system })
+    expect(result.status).toBe(200)
+
+    const [previous, ...frames] = await steps()
+    const replay = frames.map(frame => unpack(frame.prompt))
+    const delivered = replay.flat()
+    expect(delivered.flatMap(blocks).some(block => block.type === "text" && block.text === report)).toBe(true)
+    expect(frames).toHaveLength(3)
+    expect(new Set(frames.map(frame => frame.pid)).size).toBe(1)
+    for (const frame of frames) {
+      expect(frame.pid).not.toBe(previous?.pid)
+      expect(Buffer.byteLength(frame.prompt)).toBeLessThanOrEqual(180_000)
+      expect(frame.agent).toEndWith("\n\n" + system + "\n")
+    }
+    for (const chunk of replay) expectPairs(chunk)
+    expect(replay.at(-1)).toEqual([{ ...newest, content: blocks(newest) }])
+    expect(delivered).toEqual(messages.map(message => ({ ...message, content: blocks(message) })))
+  })
+
+  it("keeps under-limit requests unreduced and unchanged without system text", async () => {
+    const { send, steps } = await fixture(undefined, false, false)
+    const messages: AgMessage[] = [{ role: "user", content: [{ type: "text", text: "SKIP_TOOLS small request" }] }]
+    expect((await send(messages)).status).toBe(200)
+    const system = [{ type: "text", text: "SHORT_SYSTEM" }, { type: "text", text: "SECOND_BLOCK" }]
+    expect((await send(messages, { system })).status).toBe(200)
+    const [plain, instructed] = await steps()
+    expect(plain?.agent).toBeUndefined()
+    expect(plain?.prompt).toBe(renderAgPrompt(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages }), [], { inlineToolSchemas: false }))
+    expect(instructed?.prompt).not.toContain("SHORT_SYSTEM")
+    expect(instructed?.agent).toEndWith("\n\nSHORT_SYSTEM\nSECOND_BLOCK\n")
+    expect(instructed && unpack(instructed.prompt)).toEqual(messages)
+  })
+
+  it("fails before sending input when agy selects a different agent", async () => {
+    const { send, steps, runtime } = await fixture()
+    runtime.childEnv.AGY_FIXTURE_SELECTED_AGENT = "default"
+    const result = await send([text("SKIP_TOOLS")], { system: "Required instructions" })
+    expect(result.status).toBe(502)
+    expect(await resultMessage(result)).toContain("did not select the Meridian client agent")
     await expect(steps()).rejects.toThrow("ENOENT")
   })
 
-  it("counts client images against the context budget before loading chunked history", async () => {
-    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
-    process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "40000"
-    process.env.MERIDIAN_AGY_MAX_STEP_TOKENS = "10000"
-    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1sAAAAASUVORK5CYII=" } }
-    const conversation = (images: number) => [text("EARLIEST"), ...historicalPairs(4, "x".repeat(30000)), assistant("Done"),
-      { role: "user", content: [{ type: "text", text: "see these" }, ...Array.from({ length: images }, () => image)] }, assistant("Seen"), text("SKIP_TOOLS CURRENT_TAIL")]
-    // Text alone fits the 40,000-token budget as chunked history; eight images (8 x 1,568 tokens) do not.
-    const control = await fixture()
-    expect((await control.send(conversation(0))).status).toBe(200)
-    expect((await control.steps()).length).toBeGreaterThan(1)
+  it("fits the newest request within the context left after loading agent instructions", async () => {
+    process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "13000"
     const { send, steps } = await fixture()
-    expect((await send(conversation(8))).status).toBe(200)
-    const frames = await steps()
-    expect(frames).toHaveLength(1)
-    expect(frames[0]!.prompt).not.toStartWith("History loading step.")
-    expect(frames[0]!.prompt).toContain("CURRENT_TAIL")
-  })
-
-  it("keeps synthetic steering from a historical unit out of every chunked history step", async () => {
-    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
-    const { send, steps } = await fixture()
-    const result = await send([text("EARLIEST"), { role: "system", content: "STEERING_MID keep answers short" }, ...historicalPairs(12, "x".repeat(24000)), assistant("Done"), text("SKIP_TOOLS CURRENT_TAIL")])
-    expect(result.status).toBe(200)
-    const frames = await steps()
-    const loading = frames.slice(0, -1)
-    expect(loading.length).toBeGreaterThan(0)
-    for (const frame of loading) {
-      expect(frame.prompt).toStartWith("History loading step.")
-      expect(frame.prompt).not.toContain("STEERING_MID")
-    }
-    expect(frames.at(-1)!.prompt).toContain("STEERING_MID")
-    expect(frames.at(-1)!.prompt).toContain("CURRENT_TAIL")
-  })
-
-  it("splits the current request when the chunked final step alone is too large", async () => {
-    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
-    const { send, steps } = await fixture()
-    const message = "SKIP_TOOLS CHUNKED_HEAD " + "x".repeat(400000) + " CHUNKED_TAIL"
-    const result = await send([text("EARLIEST"), ...historicalPairs(2, "x".repeat(24000)), assistant("Done"), text(message)])
-    expect(result.status).toBe(200)
-    const prompts = (await steps()).map(frame => frame.prompt)
-    const loaded = prompts.filter(prompt => prompt.startsWith(AG_REQUEST_PREFIX))
-    expect(loaded.map(prompt => prompt.slice(prompt.indexOf("\n", AG_REQUEST_PREFIX.length) + 1, -AG_PART_END.length)).join("")).toBe(message)
-    expect(prompts.at(-1)!).toContain("Meridian abbreviated text")
-  })
-
-  it("reserves image tokens in the cold-trim budget", async () => {
-    process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "16000"
-    process.env.MERIDIAN_AGY_MAX_STEP_TOKENS = "10000"
-    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1sAAAAASUVORK5CYII=" } }
-    const { send, steps } = await fixture()
-    // The text alone fits one 10,000-token step; with six images (6 x 1,568 tokens) it no longer fits the 16,000-token context.
-    const result = await send([text("EARLIEST"), ...historicalPairs(4, "x".repeat(6000)), assistant("Done"),
-      { role: "user", content: [{ type: "text", text: "see these" }, ...Array.from({ length: 6 }, () => image)] }, assistant("Seen"), text("SKIP_TOOLS CURRENT_TAIL")])
-    expect(result.status).toBe(200)
-    const frames = await steps()
-    expect(frames).toHaveLength(1)
-    expect(frames[0]!.prompt).toContain("omitted")
-    expect(frames[0]!.prompt).toContain("CURRENT_TAIL")
-    expect(estimateAgTextTokens(frames[0]!.prompt) + 6 * 1568 + 128 + 32).toBeLessThanOrEqual(16000)
-  })
-
-  it("checks warmed image attachments as rendered and replays fresh when they exceed the estimate", async () => {
-    const { send, steps, runtime } = await fixture()
-    const first = text("SKIP_TOOLS FIRST")
-    const response = await send([first])
-    expect(response.status).toBe(200)
-    const answer = await response.json() as { content: { text: string }[] }
-    const next: AgMessage = { role: "user", content: [{ type: "text", text: "SKIP_TOOLS NEXT" }, budgetImage, budgetImage] }
-    const raw = parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] })
-    const firstPrompt = (await steps())[0]!.prompt
-    const priorInput = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
-    const roughDelta = estimateAgTokens(raw, { continuation: true }).input_tokens
-    runtime.historyLimits.contextBudget = () => priorInput + 10 + roughDelta + 128 + 32
-
-    // The placeholder estimate fits; the rendered attachment paths do not.
-    expect((await send([first, assistant(answer.content[0]!.text), next])).status).toBe(200)
-    const frames = await steps()
-    expect(frames).toHaveLength(2) // The refused continuation never reached the warm process.
-    expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
-    expect(runtime.reused).toBe(0)
-    expect(runtime.failed).toBe(0)
-  })
-
-  it("retains previously written image costs when checking warm context", async () => {
-    const { send, steps, runtime } = await fixture()
-    const first: AgMessage = { role: "user", content: [{ type: "text", text: "SKIP_TOOLS FIRST" }, budgetImage, budgetImage] }
-    const response = await send([first])
-    expect(response.status).toBe(200)
-    const answer = await response.json() as { content: { text: string }[] }
-    const firstPrompt = (await steps())[0]!.prompt
-    const priorText = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
-    runtime.historyLimits.contextBudget = () => priorText + 2000
-
-    const overBudget = await send([first, assistant(answer.content[0]!.text), text("SKIP_TOOLS NEXT")])
-    expect(overBudget.status).toBe(400)
-    expect(runtime.reused).toBe(0)
-    expect(await steps()).toHaveLength(1)
-  })
-
-  it("charges images in a live tool result before sending the batch", async () => {
-    const { send, steps, runtime } = await fixture()
-    const first = text("Look up the value")
-    const response = await send([first])
-    expect(response.status).toBe(200)
-    const answer = await response.json() as { content: ReturnType<typeof blocks> }
-    const call = answer.content.find(block => block.type === "tool_use")
-    expect(call?.type).toBe("tool_use")
-    if (call?.type !== "tool_use") throw new Error("Fixture did not return its lookup call")
-    const firstPrompt = (await steps())[0]!.prompt
-    const priorText = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
-    runtime.historyLimits.contextBudget = () => priorText + 1500
-
-    const overBudget = await send([first, { role: "assistant", content: answer.content },
-      { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: [budgetImage] }] }])
-    expect(overBudget.status).toBe(400)
-    expect(await overBudget.text()).toContain("new input exceeds the estimated Antigravity context budget")
+    const system = "s".repeat(40_000)
+    const newest = text("SKIP_TOOLS current")
+    expect((await send([text("o".repeat(15_000)), assistant("finished"), newest], { system })).status).toBe(200)
+    const [frame] = await steps()
+    expect(frame && unpack(frame.prompt).at(-1)).toEqual({ role: "user", content: [{ type: "text", text: "SKIP_TOOLS current" }] })
+    expect(estimateAgTextTokens((frame?.prompt ?? "") + system) + 32 + 128).toBeLessThanOrEqual(13_000)
   })
 
   for (const mode of ["rpc", "tool-frame", "no-marker"] as const) {
@@ -289,80 +271,12 @@ describe("Antigravity context budgeting", () => {
     })
   }
 
-  it("splits a fresh oversized user message into labeled parts without the chunked-history flag", async () => {
-    const { send, steps, runtime } = await fixture()
-    const message = "SKIP_TOOLS FRESH_HEAD\n" + "x".repeat(400000) + "\nFRESH_TAIL"
-    const result = await send([text(message)])
-    expect(result.status).toBe(200)
-    const reply = await result.json() as { content: { type: string; text: string }[] }
-    expect(reply.content).toEqual([{ type: "text", text: "READY" }])
-    const frames = await steps()
-    expect(frames.length).toBeGreaterThan(1)
-    expect(new Set(frames.map(frame => frame.pid)).size).toBe(1)
-    expectSplitFrames(frames.map(frame => frame.prompt), message)
-    expect(runtime.requests[0]!.inputTokens).toBe(120 + 100 * (frames.length - 1))
-  })
-
-  it("tolerates a denied tool attempt on a request loading step and calls the tool only from the final step", async () => {
-    const { send, steps } = await fixture("live-input-tool")
-    const message = "LIVE_HEAD\n" + "x".repeat(400000) + "\nNow call the lookup tool with the key from LIVE_HEAD."
-    const result = await send([text(message)])
-    expect(result.status).toBe(200)
-    const reply = await result.json() as { stop_reason: string; content: { type: string; name?: string; input?: unknown }[]; usage: unknown }
-    expect(reply.stop_reason).toBe("tool_use")
-    // The final step reports no usage of its own; the loading steps' usage is not the response's.
-    expect(reply.usage).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
-    expect(reply.content.filter(block => block.type === "tool_use")).toEqual([expect.objectContaining({ name: "lookup", input: { key: "probe0" } })])
-    const prompts = (await steps()).map(frame => frame.prompt)
-    expect(prompts.length).toBeGreaterThan(1)
-    // Each loading step ran its hook check (the fixture throws if the client tool was allowed) and reported a denial.
-    for (const prompt of prompts.slice(0, -1)) {
-      expect(prompt).toStartWith(AG_REQUEST_PREFIX)
-      expect(prompt).toEndWith(AG_PART_END)
-    }
-  })
-
-  it("aborts when a request loading step reports a denial without its input marker", async () => {
-    const { send, steps } = await fixture("live-input-tool-no-marker")
-    const result = await send([text("LIVE_HEAD\n" + "x".repeat(400000) + "\nNow call the lookup tool.")])
-    expect(result.status).toBe(502)
-    expect(await steps()).toHaveLength(1)
-  })
-
-  it("keeps an oversized typed request as the current request when client steering follows it", async () => {
-    process.env.MERIDIAN_AGY_MAX_PROMPT_BYTES = "10000"
-    const { send, steps } = await fixture()
-    const typed = "SKIP_TOOLS TYPED_HEAD " + "x".repeat(30000) + " TYPED_TAIL"
-    const result = await send([text(typed), { role: "system", content: "STEERING_NOTE answer briefly" }])
-    expect(result.status).toBe(200)
-    const prompts = (await steps()).map(frame => frame.prompt)
-    for (const prompt of prompts) expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(10000)
-    // The typed request is never primed as completed history: it arrives as labeled current-request parts.
-    expect(prompts.some(prompt => prompt.startsWith("History loading step."))).toBe(false)
-    const loaded = prompts.slice(0, -1).map(prompt => {
-      expect(prompt).toStartWith(AG_REQUEST_PREFIX)
-      expect(prompt).toEndWith(AG_PART_END)
-      return prompt.slice(prompt.indexOf("\n", AG_REQUEST_PREFIX.length) + 1, -AG_PART_END.length)
-    })
-    expect(loaded.join("")).toBe(typed)
-    const final = unpack(prompts.at(-1)!)
-    expect(final).toHaveLength(2)
-    expect(JSON.stringify(final[0]!.content)).toContain("Meridian abbreviated text T1.1 here.")
-    expect(final[1]).toEqual({ role: "user", content: [{ type: "text", text: "[system]\nSTEERING_NOTE answer briefly" }] })
-  })
-
-  it("splits a dense warm input over the step estimate within the same process", async () => {
+  it("rejects a dense warm input that fits the byte guard but exceeds the step estimate", async () => {
     const { send, steps } = await fixture()
     expect((await send([text("SKIP_TOOLS first")])).status).toBe(200)
-    const message = "SKIP_TOOLS WARM_HEAD " + "\u6f22".repeat(20000) + " WARM_TAIL"
-    const result = await send([text("SKIP_TOOLS first"), assistant("READY"), text(message)])
-    expect(result.status).toBe(200)
-    expect(await result.json()).toMatchObject({ content: [{ type: "text", text: "READY" }] })
-    const frames = await steps()
-    expect(frames.length).toBeGreaterThan(2)
-    expect(new Set(frames.map(frame => frame.pid)).size).toBe(1)
-    expectSplitFrames(frames.slice(1).map(frame => frame.prompt), message)
-    expect(frames.at(-1)!.prompt).toContain("The JSON below contains new messages for this ongoing client conversation.")
+    const result = await send([text("SKIP_TOOLS first"), assistant("READY"), text("\u6f22".repeat(20000))])
+    expect(result.status).toBe(400)
+    expect(await steps()).toHaveLength(1)
   })
 
   it.each([false, true])("fits an over-budget pending batch without losing correlation (native grant: %s)", async native => {
@@ -439,7 +353,7 @@ describe("Antigravity context budgeting", () => {
     expect(await steps()).toHaveLength(2)
   })
 
-  it("splits an oversized delta for a restored CLI process", async () => {
+  it("applies the step budget before starting a restored CLI process", async () => {
     const { send, steps, runtime } = await fixture(undefined, true)
     const history = [text("SKIP_TOOLS completed"), assistant("READY")]
     const native = runtime.nativeSessions!
@@ -447,14 +361,11 @@ describe("Antigravity context budgeting", () => {
     native.save(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages: [...history, text("Next")] }), history, {
       conversationId: "11111111-1111-4111-8111-111111111111", workspace, count: history.length,
     })
-    const message = "SKIP_TOOLS RESTORED_HEAD " + "\u6f22".repeat(20000) + " RESTORED_TAIL"
-    const response = await send([...history, text(message)])
-    expect(response.status).toBe(200)
+    const response = await send([...history, text("\u6f22".repeat(20000))])
+    expect(response.status).toBe(400)
     expect(runtime.restored).toBe(1)
-    const frames = await steps()
-    expect(new Set(frames.map(frame => frame.pid)).size).toBe(1)
-    expectSplitFrames(frames.map(frame => frame.prompt), message)
-    expect(frames.at(-1)!.prompt).toContain("The JSON below contains new messages for this ongoing client conversation.")
+    expect(await resultMessage(response)).toContain("estimated")
+    await expect(steps()).rejects.toThrow("ENOENT")
   })
 
   for (const extraCache of [0, 1]) it(`bases warm admission on the latest reported call (${extraCache ? "one token over" : "exact fit"})`, async () => {
@@ -502,7 +413,7 @@ describe("Antigravity context budgeting", () => {
     messages.push({ role: "assistant", content: second.content }, { role: "user", content: batch.map(block => ({ type: "tool_result", tool_use_id: block.id, content: "small" })) })
     const refused = await send(messages)
     expect(refused.status).toBe(400)
-    expect(await refused.text()).toContain("new input exceeds the estimated Antigravity context budget")
+    expect(await refused.text()).toContain("Antigravity cannot fit this input in the remaining budget")
     const delivered = (await steps()).filter(line => "result" in line)
     expect(delivered).toHaveLength(1) // Only the first result; neither member of the refused batch.
   })
@@ -513,7 +424,7 @@ describe("Antigravity context budgeting", () => {
     runtime.childEnv.AGY_FIXTURE_PRIMING_CACHE = "500000"
     const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), assistant("Done"), text("SKIP_TOOLS CURRENT_TAIL")])
     expect(result.status).toBe(400)
-    expect(await result.text()).toContain("prompt is too long: new input exceeds the estimated Antigravity context budget")
+    expect(await result.text()).toContain("Antigravity cannot fit this input in the remaining budget")
     expect(await steps()).toHaveLength(1)
   })
 
@@ -627,26 +538,6 @@ describe("Antigravity context budgeting", () => {
   })
 })
 
-/** Request loading frames, then one final frame that anchors the same verbatim text, each within the default step limits. */
-function expectSplitFrames(prompts: string[], message: string) {
-  for (const prompt of prompts) {
-    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(180000)
-    expect(estimateAgTextTokens(prompt)).toBeLessThanOrEqual(52000)
-  }
-  const parts = prompts.slice(0, -1).map(prompt => {
-    expect(prompt).toStartWith(AG_REQUEST_PREFIX)
-    expect(prompt).toEndWith(AG_PART_END)
-    const rest = prompt.slice(AG_REQUEST_PREFIX.length, -AG_PART_END.length), newline = rest.indexOf("\n")
-    return { label: rest.slice(0, newline), body: rest.slice(newline + 1) }
-  })
-  expect(parts.map(part => part.label)).toEqual(parts.map((_, at) => `Text T1.1 of the current request, part ${at + 1}/${parts.length}:`))
-  expect(parts.map(part => part.body).join("")).toBe(message)
-  const final = prompts.at(-1)!
-  expect(final).toStartWith("The earlier input steps contain verbatim parts of the current user message (text T1.1 in")
-  const [anchored] = unpack(final)
-  const content = typeof anchored!.content === "string" ? anchored!.content : (anchored!.content[0] as { text: string }).text
-  expect(content).toStartWith(message.slice(0, 20))
-  expect(content).toEndWith(message.slice(-10))
-  expect(content).toContain("Meridian abbreviated text T1.1 here.")
-  expect(content.length).toBeLessThan(3000)
+async function resultMessage(response: Response): Promise<string> {
+  return (await response.json() as { error: { message: string } }).error.message
 }
