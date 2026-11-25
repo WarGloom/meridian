@@ -110,16 +110,7 @@ or active-resume guarantee. No automatic client-side reconciliation UI is claime
 `MERIDIAN_AGY_IDLE_CONVERSATION_MS` keeps a completed conversation's live process
 for the next turn (default: the tool timeout); a later turn replays the full history.
 `MERIDIAN_AGY_MAX_CONCURRENT` bounds concurrent CLI processes (default 4).
-agy keeps only about 192,000 bytes of one input step and silently drops the rest;
-a started or replayed conversation sends its whole history in one step, history last.
-`MERIDIAN_AGY_MAX_PROMPT_BYTES` (default 190,000) keeps that prompt under the limit by
-shortening the oldest large tool results, arguments and text first and the newest round
-last, with a note to the model to re-read what it needs. A current request whose text or
-client contract alone does not fit is split verbatim across several input steps instead.
-A request that still does not fit (for example oversized newest tool results), or that uses
-structured output or native grants, fails with 400 `prompt is too long` instead of being
-answered from part of it.
-Request/response/attachment buffers are also bounded; see the backend guide.
+Meridian caps each input at 180,000 UTF-8 bytes by default. `AG_MAX_PROMPT_BYTES` and `MERIDIAN_AGY_MAX_PROMPT_BYTES` default to 190,000, but the effective runtime limit is the lower of that value and `MERIDIAN_AGY_HISTORY_STEP_BYTES` (default 180,000; maximum 190,000). An oversized cold request with a workspace agent tries bounded multi-step history replay before single-input trimming. `MERIDIAN_AGY_CHUNKED_HISTORY=1` enables that path without a workspace agent. Structured output and native capabilities use the single-input policy. A newest request that cannot fit, or an indivisible tool-result batch that cannot fit, fails with HTTP 400 `prompt is too long`; Meridian never answers from a silently truncated request. Meridian marks shortened results and history. Request/response/attachment buffers are also bounded; see the backend guide.
 
 These controls do not cap the entire multi-turn task's tokens, number of tool
 rounds, or external tool execution duration. Set those in the executing client or
