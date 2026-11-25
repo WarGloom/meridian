@@ -3,6 +3,8 @@
 const { spawnSync } = require('node:child_process')
 const { readFileSync, appendFileSync } = require('node:fs')
 const args = process.argv.slice(2)
+const agentName = args.includes('--agent') ? args[args.indexOf('--agent') + 1] : undefined
+let agent
 let contextFrameIndex
 const emit = value => {
   if (contextFrameIndex !== undefined && value.step_update) {
@@ -13,20 +15,17 @@ const emit = value => {
 const nativePrompts = []
 async function main(inputPrompt) {
   if (args[0] === '--version') return console.log(process.env.AGY_FIXTURE_VERSION || '1.5.13')
-  if (args[0] === 'models') return console.log('fixture-model\tFixture Model\nfixture-model-high\tFixture High\ngemini-fixture-low\tGemini Low\ngemini-fixture-medium\tGemini Medium\ngemini-fixture-high\tGemini High')
+  if (args[0] === 'models') return console.log('fixture-model\tFixture Model\nfixture-model-high\tFixture High\ngemini-fixture-low\tGemini Low\ngemini-fixture-medium\tGemini Medium\ngemini-fixture-high\tGemini High\nclaude-sonnet-5-5-high\tClaude Sonnet High\nclaude-sonnet-5-5-low\tClaude Sonnet Low')
   let prompt = args[args.indexOf('-p') + 1]
   if (inputPrompt !== undefined) prompt = inputPrompt
   nativePrompts.push(prompt)
   if (inputPrompt !== undefined && process.env.AGY_FIXTURE_CONTEXT_LOG) {
     contextFrameIndex = (nativePrompts.length - 1) * 2
-    const primingMode = process.env.AGY_FIXTURE_CONTEXT_PRIMING
-    const skipMarker = primingMode === 'no-marker' ||
-      (primingMode === 'live-input-tool-no-marker' && prompt.startsWith('Request loading step.'))
-    if (!skipMarker) {
+    if (process.env.AGY_FIXTURE_CONTEXT_PRIMING !== 'no-marker') {
       emit({ event: 'step_update', step_update: { step_type: 'user_input', step_index: contextFrameIndex } })
     }
-    appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, prompt }) + '\n')
-    if (/^(History|Contract|Request) loading step\./.test(prompt)) {
+    appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, prompt, agent }) + '\n')
+    if (prompt.startsWith('History loading step.')) {
       const result = spawnSync(process.execPath, ['policy.cjs'], {
         input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'meridian_client', ToolName: 'lookup' } } }),
         encoding: 'utf8',
@@ -36,9 +35,6 @@ async function main(inputPrompt) {
       if (mode === 'tool-frame') {
         emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'lookup' } })
       }
-      // agy 1.5.13 lets the model attempt a tool on a live request part; the hook denies it and the result lists the denial.
-      const deniedEarly = (mode === 'live-input-tool' || mode === 'live-input-tool-no-marker') && /^(Contract|Request) loading step\./.test(prompt)
-      if (deniedEarly) emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'call_mcp_tool', state: 'ACTIVE' } })
       if (mode === 'rpc') {
         const config = JSON.parse(readFileSync('.agents/mcp_config.json', 'utf8'))
         const response = await fetch(config.mcpServers.meridian_client.serverUrl, {
@@ -52,7 +48,7 @@ async function main(inputPrompt) {
       }
       if (mode !== 'silent') emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'PRIMING_ACK' } })
       emit({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage: { input_tokens: 100, output_tokens: 1, cache_read_tokens: Number(process.env.AGY_FIXTURE_PRIMING_CACHE || 0) } } })
-      return emit({ event: 'result', result: { status: 'SUCCESS', ...(deniedEarly ? { denied_actions: [{ action: 'call_mcp_tool' }] } : {}) } })
+      return emit({ event: 'result', result: { status: 'SUCCESS' } })
     }
     if (prompt.startsWith('The earlier input steps')) {
       emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'STALE_ACK', step_index: contextFrameIndex - 1 } })
@@ -65,7 +61,16 @@ async function main(inputPrompt) {
   }
   if (prompt === '/config' && process.env.AGY_FIXTURE_CONFIG_EXIT) return process.exit(2)
   if (prompt === '/config') return emit({ conversation_id: '', status: 'SUCCESS', duration_seconds: 0, num_turns: 0, response: 'customModelsConfig\t' + (process.env.AGY_FIXTURE_CUSTOM ? '{"fixture":{}}' : '') + '\nmodelProvider\t' + (process.env.AGY_FIXTURE_API ? 'gemini' : '') + '\ngcp\t\nuseG1Credits\tfalse' })
-  if (prompt === '/usage') return emit({command:{data:{groups:[{name:'Gemini Models',buckets:[{id:'gemini-5h',window:'5h',remaining_fraction:0.75,reset_time:'2099-01-01T00:00:00Z'}]}]}}})
+  if (prompt === '/usage') {
+    const buckets = [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.75, reset_time: '2099-01-01T00:00:00Z' }]
+    if (process.env.AGY_FIXTURE_QUOTA) buckets.push({ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.875, reset_time: process.env.AGY_FIXTURE_QUOTA === 'malformed' ? 'not a date' : undefined })
+    const groups = [{ name: 'Gemini Models', buckets }]
+    if (process.env.AGY_FIXTURE_QUOTA === 'mixed') groups.push({ name: 'Claude/GPT', buckets: [
+      { id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+      { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.5, reset_time: '2020-01-01T00:00:00Z' },
+    ] })
+    return emit({ command: { data: { groups } } })
+  }
   if (prompt.includes('POLICY_PROBE')) {
     const check = (input, decision) => {
       const child = spawnSync(process.execPath, ['policy.cjs'], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8' })
@@ -95,7 +100,8 @@ async function main(inputPrompt) {
     }
   }
   if (prompt.includes('EFFORT_PROBE') && args[args.indexOf('--effort') + 1] !== 'high') throw new Error('Native effort flag missing')
-  emit({ event: 'init', ...(prompt.includes('INIT_CID') ? { conversation_id: 'parent-conv' } : {}) })
+  if (args.includes('--model') && args[args.indexOf('--model') + 1].startsWith('claude-') && args.includes('--effort')) throw new Error('Claude variant received the unsupported effort flag')
+  if (!agentName) emit({ event: 'init', ...(prompt.includes('INIT_CID') ? { conversation_id: 'parent-conv' } : {}) })
   if (prompt.includes('USAGE_THEN_RATE_LIMIT')) {
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 50, output_tokens: 0, cache_read_tokens: 0 } } })
     return emit({ event: 'result', result: { status: 'ERROR', error: 'Quota exhausted; retry in 45 seconds' } })
@@ -105,6 +111,17 @@ async function main(inputPrompt) {
     return emit({ event: 'result', result: { status: 'ERROR', error: 'Quota exhausted; retry in 45 seconds' } })
   }
   if (prompt.includes('EMPTY_SUCCESS')) return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  if (prompt.includes('COALESCED_QUOTA')) {
+    return process.stdout.write([
+      { event: 'step_update', step_update: { state: 'DONE', usage: { input_tokens: 1 } } },
+      { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Buffered output' } },
+      { event: 'result', result: { status: 'ERROR', error: 'Quota exhausted; retry in 45 seconds' } },
+    ].map(frame => JSON.stringify(frame) + '\n').join(''))
+  }
+  if (prompt.includes('PARTIAL_QUOTA')) {
+    emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'PARTIAL_TEXT' } })
+    return emit({ event: 'result', result: { status: 'ERROR', error: 'Quota exhausted; retry in 45 seconds' } })
+  }
   if (prompt.includes('RATE_LIMIT')) return emit({event:'result',result:{status:'ERROR',error:'Quota exhausted; retry in 45 seconds'}})
   if (prompt.includes('HANG')) { setInterval(() => {}, 1000); return }
   if (prompt.includes('MALFORMED')) { console.log('not JSON'); return }
@@ -313,6 +330,10 @@ function mcpValue(result) {
 }
 async function run() {
   if (!args.includes('--input-format')) return main()
+  if (agentName) {
+    agent = readFileSync(`.agents/agents/${agentName}.md`, 'utf8')
+    emit({ event: 'init', init: { agent: process.env.AGY_FIXTURE_SELECTED_AGENT ?? agentName } })
+  }
   const lines = require('node:readline').createInterface({ input: process.stdin })
   for await (const line of lines) await main(JSON.parse(line).message.content)
 }
