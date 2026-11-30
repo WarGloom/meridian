@@ -88,7 +88,7 @@ describe("meridian setup CLI", () => {
     expect(config.plugin[0]).toEndWith(join("plugin", "meridian"))
   })
 
-  test.each(["2.2.0", "2.4.1"])("upgrades OpenCode %s configuration to exactly one V2 plugin", (version) => {
+  test.each(["2.2.0", "2.4.1", "2.4.3"])("upgrades OpenCode %s configuration to exactly one V2 plugin", (version) => {
     const binary = writeVersionCommand(root, "opencode v" + version)
     const original = {
       model: "openai/keep-model",

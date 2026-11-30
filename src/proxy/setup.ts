@@ -143,6 +143,7 @@ export const SUPPORTED_OPENCODE_V2_VERSIONS = new Set([
   "2.0.31",
   "2.2.0",
   "2.4.1",
+  "2.4.3",
 ])
 
 /** Check our package manifest and entry without executing plugin code during setup. */

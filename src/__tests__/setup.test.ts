@@ -75,7 +75,7 @@ describe("findOpencodeConfigPath", () => {
 })
 
 describe("OpenCode generation detection", () => {
-  it("allows only V2 hosts validated by the bundled plugin", () => {
+  it("lists only the V2 versions admitted by setup", () => {
     expect(SUPPORTED_OPENCODE_V2_VERSIONS).toEqual(new Set([
       "0.0.0-beta-18314",
       "0.0.0-beta-18866",
@@ -85,6 +85,7 @@ describe("OpenCode generation detection", () => {
       "2.0.31",
       "2.2.0",
       "2.4.1",
+      "2.4.3",
     ]))
   })
 
