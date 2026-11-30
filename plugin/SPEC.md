@@ -93,6 +93,12 @@ The fixture denies the `execute` permission so the host advertises the direct
 read tool instead of placing it behind Code Mode. This is not a live provider
 qualification. Keep the real subscription and pool gate open until verified.
 
+Setup supports exact OpenCode 2.4.3. The credentialless stable-host fixture
+qualifies catalog discovery, signed primary requests, resume, auxiliary-session
+isolation, and a client tool round trip on that version. It makes no upstream
+model requests. It loads Meridian alone; combined routing with another plugin
+requires separate qualification.
+
 ## Known limitations
 
 - With no catalog discovered from the configured URL, the built-in catalog
