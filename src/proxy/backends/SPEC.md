@@ -71,6 +71,11 @@ A supplied reset time must be a parseable date; malformed values still fail the 
 All other required fields stay required. Quota snapshots do not drive pool
 cooldowns.
 
+A quota refusal whose CLI text names its reset (`Resets in 3h36m50s.`) reports
+that wait, capped at 24 hours, as `retry_after` or `Retry-After` and as the
+pool cooldown of that model. An explicit "retry after N seconds" takes precedence;
+a refusal with neither keeps the 60-second default.
+
 ### Participation in the Claude priority pool
 
 The combined listener uses a private attempt API on the same backend instance.
