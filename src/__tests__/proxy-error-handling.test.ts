@@ -244,6 +244,8 @@ describe("Error classification", () => {
             expect(payload.error.type).toBe("rate_limit_error")
             expect(payload.error.code).toBe(window === "current" ? "insufficient_quota" : undefined)
             expect(payload.error.retry_after).toBe(55907)
+            if (window === "current") expect(payload.error.message).toMatch(/wait for .*reset/i)
+            else expect(payload.error.message).toMatch(/try again/i)
           } finally {
             rateLimitStore.clear("default")
           }
