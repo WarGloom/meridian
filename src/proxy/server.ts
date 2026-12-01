@@ -843,6 +843,16 @@ function classifyBookkeepingFailure(error: unknown, message: string, model?: str
     : classifyError(message, model)
 }
 
+function providerErrorBody(error: { type: string; message: string }, refusal: LimitDiagnosis | null, retryAfter: number | null) {
+  return {
+    type: error.type,
+    ...(refusal?.reported && refusal.bucket
+      ? { code: "insufficient_quota", message: "Claude usage quota exhausted. Switch models or wait for the usage window to reset." }
+      : { message: error.message }),
+    ...retryAfterBodyFields(retryAfter),
+  }
+}
+
 /**
  * Begin the daily registry check, if the operator has asked for one.
  *
@@ -9455,7 +9465,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 if (!(error instanceof UpstreamIdleError)) {
                   safeEnqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
                     type: "error",
-                    error: { type: streamErr.type, message: streamErr.message, ...(refusal?.reported && refusal.bucket ? { code: "insufficient_quota" } : {}), ...retryAfterBodyFields(streamRetryAfter) }
+                    error: providerErrorBody(streamErr, refusal, streamRetryAfter),
                   })}\n\n`), "error_event_before_stop")
                 }
                 safeEnqueue(encoder.encode(
@@ -9466,7 +9476,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // close — the error event is the whole response.
                 safeEnqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
                   type: "error",
-                  error: { type: streamErr.type, message: streamErr.message, ...(refusal?.reported && refusal.bucket ? { code: "insufficient_quota" } : {}), ...retryAfterBodyFields(streamRetryAfter) }
+                  error: providerErrorBody(streamErr, refusal, streamRetryAfter),
                 })}\n\n`), "error_event")
               }
               if (!streamClosed) {
@@ -9653,14 +9663,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return new Response(
           JSON.stringify({
             type: "error",
-            error: {
-              type: classified.type,
-              message: classified.message,
-              ...(refusal?.reported && refusal.bucket ? { code: "insufficient_quota" } : {}),
-              // Mirrored in the body so one field name means one thing on both
-              // the JSON and SSE paths; the header above is the contract.
-              ...retryAfterBodyFields(retryAfter),
-            },
+            error: providerErrorBody(classified, refusal, retryAfter),
           }),
           {
             status: classified.status,
