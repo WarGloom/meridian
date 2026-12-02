@@ -3292,6 +3292,42 @@ describe("per-model weekly bench", () => {
     expect(await attempts(app, "claude-opus-4-1", "opus after the reached-banner refusal")).toEqual(["work"])
   }, 20_000)
 
+  it("benches only Fable when the SDK names the included Fable allowance", async () => {
+    const fableReset = Date.now() + 5 * DAY_MS
+    rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day_overage_included", utilization: 1, resetsAt: fableReset })
+    failureMessage = `${FABLE_LIMIT} · resets Dec 8, 4am (Asia/Jerusalem). Switch to another model, or manage usage credits at https://claude.ai/settings/usage`
+    failingModelDirs.set("prof-work", "fable")
+    const app = createTestApp()
+
+    const first = await attempts(app, "claude-fable-5-2", "fable refused on work by its included allowance")
+    expect(first[0]).toBe("work")
+    expect(first.at(-1)).toBe("personal")
+    const after = await health(app)
+    expect(after.exhausted).toEqual([])
+    expect(after.exhaustedModels).toEqual([{ id: "work", modelFamily: "fable", until: fableReset, reason: "rate_limit_error" }])
+    expect(after.spent.map(entry => entry.diagnosis)).toEqual([expect.objectContaining({ bucket: "seven_day_overage_included", reported: true, source: "sdk_event" })])
+
+    // Other models stay on the profile; Fable goes straight to the next one.
+    expect(await attempts(app, "claude-sonnet-4-5", "sonnet after the allowance refusal")).toEqual(["work"])
+    expect(await attempts(app, "claude-fable-5-2", "fable after the allowance refusal")).toEqual(["personal"])
+  }, 20_000)
+
+  it("benches the whole profile for an SDK-reported account-wide window", async () => {
+    for (const rateLimitType of ["seven_day", "five_hour"] as const) {
+      rateLimitStore.clear()
+      rateLimitStore.record("work", { status: "rejected", rateLimitType, utilization: 1, resetsAt: Date.now() + DAY_MS / 2 })
+      failureMessage = FABLE_LIMIT
+      failingModelDirs.set("prof-work", "fable")
+      const app = createTestApp()
+
+      expect((await attempts(app, "claude-fable-5-2", `fable refused by ${rateLimitType}`)).at(-1)).toBe("personal")
+      const after = await health(app)
+      expect(after.exhausted.map(entry => entry.id)).toEqual(["work"])
+      expect(after.exhaustedModels).toEqual([])
+      expect(await attempts(app, "claude-sonnet-4-5", `sonnet after ${rateLimitType}`)).toEqual(["personal"])
+    }
+  }, 20_000)
+
   it("benches the whole profile when a reported Fable bucket comes back on an Opus refusal", async () => {
     failureMessage = FABLE_LIMIT
     failingModelDirs.set("prof-work", "opus")

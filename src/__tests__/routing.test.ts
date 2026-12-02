@@ -301,6 +301,7 @@ describe("per-model weekly buckets", () => {
 
   it("maps only per-model weekly buckets to a family", () => {
     expect(perModelBucketFamily("seven_day_fable")).toBe("fable")
+    expect(perModelBucketFamily("seven_day_overage_included")).toBe("fable")
     expect(perModelBucketFamily("seven_day_opus")).toBe("opus")
     expect(perModelBucketFamily("seven_day_sonnet")).toBe("sonnet")
     for (const bucket of ["five_hour", "seven_day", "seven_day_oauth_apps", "seven_day_cowork", "constructor", "", null, undefined]) {
