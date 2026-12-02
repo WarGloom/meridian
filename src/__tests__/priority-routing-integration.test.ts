@@ -3543,10 +3543,11 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     }
   }
 
-  function stubOAuthEndpoints(status = 200, resetOutcome?: unknown, resetStatus = 200) {
+  function stubOAuthEndpoints(status = 200, resetOutcome?: unknown, resetStatus = 200, usage?: () => Response | Promise<Response>) {
     const syntheticFetch = Object.assign(
       async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         const url = String(input)
+        if (url === "https://api.anthropic.com/api/oauth/usage?cedar_ember=1" && usage) return usage()
         if (url === "https://api.anthropic.com/api/oauth/profile") {
           return Response.json({
             organization: {
@@ -3933,6 +3934,102 @@ describe("re-authenticated profile unbenching (#1385)", () => {
       expect(rateLimitStore.get("work", "five_hour")?.status).toBe("rejected")
     }, 20_000)
   }
+
+  describe("ordinary quota refresh", () => {
+    let now: number
+    let turn: number
+    let clock: { mockRestore(): void }
+
+    beforeEach(() => {
+      now = Date.now()
+      turn = 0
+      clock = spyOn(Date, "now").mockImplementation(() => now)
+      __setFetchOAuthUsageOverride(null)
+    })
+    afterEach(() => clock.mockRestore())
+
+    function usageReading(percentUsed: Readonly<Record<string, number>>, exhausted?: readonly string[]) {
+      return Response.json({ cedar_ember: { eligible: true, exhausted, grants: [{
+        id: "launch-2610-fable", resets_left: 1, clears: ["seven_day_overage_included"], percent_used: percentUsed,
+      }] } })
+    }
+
+    async function refuseModel(app: TestApp, model: string, bucket: "seven_day_overage_included" | "seven_day_opus") {
+      rateLimitStore.record("work", { status: "rejected", rateLimitType: bucket, utilization: 1, resetsAt: now + 3 * 24 * 60 * 60_000 })
+      failingModelDirs.set("prof-work", bucket === "seven_day_opus" ? "opus" : "fable")
+      expect((await postMessages(app, { model, content: "provider refused " + bucket, stream: false })).status).toBe(200)
+      failingModelDirs.delete("prof-work")
+      now += 1
+    }
+
+    async function checkFableRoute(app: TestApp, profile: "work" | "personal") {
+      capturedEnvs = []
+      expect((await postMessages(app, { model: "claude-fable-5-2", content: "Fable routing attempt " + ++turn, stream: false })).status).toBe(200)
+      expect(capturedEnvs).toEqual([expect.stringContaining("prof-" + profile)])
+    }
+
+    for (const path of ["/v1/usage/quota?profile=work", "/v1/usage/quota/all"]) {
+      it("restores Fable but not Opus after a fresh matching reading on " + path, async () => {
+        const { app, workDir } = createReauthTestApp()
+        await refuseModel(app, "claude-opus-4-1", "seven_day_opus")
+        await refuseModel(app, "claude-fable-5-2", "seven_day_overage_included")
+        await checkFableRoute(app, "personal")
+        await seedResetCredentials(workDir)
+        let calls = 0
+        stubOAuthEndpoints(200, undefined, 200, () => {
+          calls++
+          return usageReading({ seven_day_overage_included: 0 })
+        })
+        expect((await app.fetch(new Request("http://localhost" + path))).status).toBe(200)
+        expect(calls).toBe(1)
+        await checkFableRoute(app, "work")
+        const health = await app.fetch(new Request("http://localhost/profiles/health"))
+        expect(await health.json()).toMatchObject({ exhausted: [], exhaustedModels: [{ id: "work", modelFamily: "opus" }] })
+      }, 20_000)
+    }
+
+    it.each([
+      ["still exhausted", { seven_day_overage_included: 100 }, undefined],
+      ["missing the exact bucket", { seven_day_fable: 0 }, undefined],
+      ["invalid percentage", { seven_day_overage_included: -1 }, undefined],
+      ["contradictory", { seven_day_overage_included: 0 }, ["seven_day_overage_included"]],
+    ] as const)("retains the Fable bench when a fresh reading is %s", async (_case, percentUsed, exhausted) => {
+      const { app, workDir } = createReauthTestApp()
+      await refuseModel(app, "claude-fable-5-2", "seven_day_overage_included")
+      await seedResetCredentials(workDir)
+      stubOAuthEndpoints(200, undefined, 200, () => usageReading(percentUsed, exhausted))
+      expect((await app.fetch(new Request("http://localhost/v1/usage/quota/all"))).status).toBe(200)
+      await checkFableRoute(app, "personal")
+    }, 20_000)
+
+    it("retains a newer refusal when an older refresh finishes, including on cache replay and error", async () => {
+      const { app, workDir } = createReauthTestApp()
+      await seedResetCredentials(workDir)
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<Response>()
+      stubOAuthEndpoints(200, undefined, 200, () => {
+        entered.resolve()
+        return release.promise
+      })
+      const refresh = app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      try {
+        await entered.promise
+        now += 1
+        await refuseModel(app, "claude-fable-5-2", "seven_day_overage_included")
+      } finally {
+        release.resolve(usageReading({ seven_day_overage_included: 0 }))
+      }
+      expect((await refresh).status).toBe(200)
+      await checkFableRoute(app, "personal")
+      const poll = () => app.fetch(new Request("http://localhost/v1/usage/quota/all"))
+      expect((await poll()).status).toBe(200)
+      await checkFableRoute(app, "personal")
+      now += 6 * 60_000
+      stubOAuthEndpoints(200, undefined, 200, () => new Response(null, { status: 503 }))
+      expect(await (await poll()).json()).toMatchObject({ profiles: [{ id: "work", stale: true }, { id: "personal" }] })
+      await checkFableRoute(app, "personal")
+    }, 20_000)
+  })
 
   it("lifts a model bench when a confirmed reset clears that model's bucket", async () => {
     const { app, workDir } = createReauthTestApp()
