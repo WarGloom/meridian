@@ -309,7 +309,7 @@ export interface ModelExhaustionEntry extends ExhaustionEntry {
 }
 
 type Mark = { until: number; reason: string }
-type ModelMark = Mark & { readonly bucket: string }
+type ModelMark = Mark & { readonly bucket: string; observedAt: number }
 
 /**
  * In-memory per-profile exhaustion marks with expiry. Deliberately not
@@ -342,8 +342,12 @@ export class ProfileExhaustion {
       this.modelMarks.set(id, families)
     }
     const existing = families.get(family)
-    if (existing && existing.until >= until) return
-    families.set(family, { until, reason, bucket })
+    const observedAt = this.now()
+    if (existing && existing.until >= until) {
+      existing.observedAt = observedAt
+      return
+    }
+    families.set(family, { until, reason, bucket, observedAt })
   }
 
   extendModel(id: string, bucket: string, until: number): void {
@@ -376,11 +380,11 @@ export class ProfileExhaustion {
     return Math.max(this.marks.get(id)?.until ?? 0, this.modelMarks.get(id)?.get(family)?.until ?? 0)
   }
 
-  clearModelBuckets(id: string, cleared: readonly string[]): void {
+  clearModelBuckets(id: string, cleared: readonly string[], refusedBefore = Infinity): void {
     const families = this.modelMarks.get(id)
     if (!families) return
     for (const [family, mark] of families) {
-      if (cleared.includes(mark.bucket)) families.delete(family)
+      if (mark.observedAt < refusedBefore && cleared.includes(mark.bucket)) families.delete(family)
     }
     if (families.size === 0) this.modelMarks.delete(id)
   }
