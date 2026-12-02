@@ -3948,15 +3948,15 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     })
     afterEach(() => clock.mockRestore())
 
-    function usageReading(percentUsed: Readonly<Record<string, number>>, exhausted?: readonly string[]) {
-      return Response.json({ cedar_ember: { eligible: true, exhausted, grants: [{
+    function usageReading(percentUsed: Readonly<Record<string, number>>, exhausted?: readonly string[], windows?: Readonly<Record<string, unknown>>) {
+      return Response.json({ ...windows, cedar_ember: { eligible: true, exhausted, grants: [{
         id: "launch-2610-fable", resets_left: 1, clears: ["seven_day_overage_included"], percent_used: percentUsed,
       }] } })
     }
 
-    async function refuseModel(app: TestApp, model: string, bucket: "seven_day_overage_included" | "seven_day_opus") {
+    async function refuseModel(app: TestApp, model: string, bucket: "seven_day_overage_included" | "seven_day_opus" | "seven_day_sonnet") {
       rateLimitStore.record("work", { status: "rejected", rateLimitType: bucket, utilization: 1, resetsAt: now + 3 * 24 * 60 * 60_000 })
-      failingModelDirs.set("prof-work", bucket === "seven_day_opus" ? "opus" : "fable")
+      failingModelDirs.set("prof-work", bucket === "seven_day_overage_included" ? "fable" : bucket.slice("seven_day_".length))
       expect((await postMessages(app, { model, content: "provider refused " + bucket, stream: false })).status).toBe(200)
       failingModelDirs.delete("prof-work")
       now += 1
@@ -3969,22 +3969,29 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     }
 
     for (const path of ["/v1/usage/quota?profile=work", "/v1/usage/quota/all"]) {
-      it("restores Fable but not Opus after a fresh matching reading on " + path, async () => {
+      it("restores only the included Fable allowance after a fresh matching reading on " + path, async () => {
         const { app, workDir } = createReauthTestApp()
         await refuseModel(app, "claude-opus-4-1", "seven_day_opus")
+        await refuseModel(app, "claude-sonnet-4-5", "seven_day_sonnet")
         await refuseModel(app, "claude-fable-5-2", "seven_day_overage_included")
         await checkFableRoute(app, "personal")
         await seedResetCredentials(workDir)
         let calls = 0
         stubOAuthEndpoints(200, undefined, 200, () => {
           calls++
-          return usageReading({ seven_day_overage_included: 0 })
+          const available = { utilization: 10, resets_at: new Date(now + 86_400_000).toISOString() }
+          return usageReading({ seven_day_overage_included: 0 }, undefined, {
+            seven_day_opus: available,
+            seven_day_sonnet: available,
+          })
         })
         expect((await app.fetch(new Request("http://localhost" + path))).status).toBe(200)
         expect(calls).toBe(1)
         await checkFableRoute(app, "work")
         const health = await app.fetch(new Request("http://localhost/profiles/health"))
-        expect(await health.json()).toMatchObject({ exhausted: [], exhaustedModels: [{ id: "work", modelFamily: "opus" }] })
+        expect(await health.json()).toMatchObject({ exhausted: [], exhaustedModels: [
+          { id: "work", modelFamily: "opus" }, { id: "work", modelFamily: "sonnet" },
+        ] })
       }, 20_000)
     }
 

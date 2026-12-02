@@ -193,16 +193,15 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   took the per-model path, so the profile is benched for that family alone.
   `diagnosis.bucket` cannot say that on its own, because a rejected SDK event
   from an earlier refusal can name a bucket this refusal was not benched for.
-- **Ordinary quota reads can restore model routing.** A new local provider
-  read through either quota GET route can lift only the matching model bench
-  for the queried profile. A current window needs a utilization below 100%
-  and a future reset. The included Fable allowance uses the exact bucket's
-  percentage in the provider's grant data; a generic Fable row alone does not
-  identify that bucket. Full, missing, invalid or conflicting readings do not
-  lift the bench. The read must start after the marked refusal and any newer
-  rejection for that bucket. Cache hits, followed snapshots and failed reads
-  do not lift benches. The routes do not clear account-wide marks or redeem
-  grants.
+- **Ordinary quota reads can restore included Fable routing.** A new local
+  provider read through either quota GET route can lift only the queried
+  profile's mark for `seven_day_overage_included`. It needs a percentage below
+  100% for that exact bucket in the provider's grant data. A generic Fable
+  row alone does not identify the bucket. Full, missing, invalid or conflicting
+  readings do not lift the mark. The read must start after the marked refusal
+  and any newer rejection for that bucket. Cache hits, followed snapshots and
+  failed reads do not lift the mark. The routes do not clear other marks or
+  redeem grants.
 - **Account identity is Meridian's own record, re-read per credential.**
   `GET /api/oauth/profile` supplies the organization name, account and
   organization UUIDs and email; they are kept in `organizations.json` beside
