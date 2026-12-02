@@ -309,6 +309,7 @@ export interface ModelExhaustionEntry extends ExhaustionEntry {
 }
 
 type Mark = { until: number; reason: string }
+type ModelMark = Mark & { readonly bucket: string }
 
 /**
  * In-memory per-profile exhaustion marks with expiry. Deliberately not
@@ -323,7 +324,7 @@ type Mark = { until: number; reason: string }
  */
 export class ProfileExhaustion {
   private readonly marks = new Map<string, Mark>()
-  private readonly modelMarks = new Map<string, Map<ClaudeModelFamily, Mark>>()
+  private readonly modelMarks = new Map<string, Map<ClaudeModelFamily, ModelMark>>()
   constructor(private readonly now: () => number = Date.now) {}
 
   mark(id: string, until: number, reason: string): void {
@@ -332,7 +333,9 @@ export class ProfileExhaustion {
     this.marks.set(id, { until, reason })
   }
 
-  markModel(id: string, family: ClaudeModelFamily, until: number, reason: string): void {
+  markModel(id: string, bucket: string, until: number, reason: string): void {
+    const family = perModelBucketFamily(bucket)
+    if (!family) return
     let families = this.modelMarks.get(id)
     if (!families) {
       families = new Map()
@@ -340,7 +343,13 @@ export class ProfileExhaustion {
     }
     const existing = families.get(family)
     if (existing && existing.until >= until) return
-    families.set(family, { until, reason })
+    families.set(family, { until, reason, bucket })
+  }
+
+  extendModel(id: string, bucket: string, until: number): void {
+    const family = perModelBucketFamily(bucket)
+    const mark = family && this.modelMarks.get(id)?.get(family)
+    if (mark && mark.bucket === bucket && mark.until > this.now() && mark.until < until) mark.until = until
   }
 
   /** Whether a request for `family` must skip this profile. Without a family only profile-wide marks count. */
@@ -355,18 +364,25 @@ export class ProfileExhaustion {
   }
 
   forget(id: string): void {
-    this.marks.delete(id)
+    this.forgetProfileWide(id)
     this.modelMarks.delete(id)
+  }
+
+  forgetProfileWide(id: string): void {
+    this.marks.delete(id)
   }
 
   until(id: string, family: ClaudeModelFamily): number {
     return Math.max(this.marks.get(id)?.until ?? 0, this.modelMarks.get(id)?.get(family)?.until ?? 0)
   }
 
-  forgetModel(id: string, family: ClaudeModelFamily): void {
+  clearModelBuckets(id: string, cleared: readonly string[]): void {
     const families = this.modelMarks.get(id)
-    families?.delete(family)
-    if (families?.size === 0) this.modelMarks.delete(id)
+    if (!families) return
+    for (const [family, mark] of families) {
+      if (cleared.includes(mark.bucket)) families.delete(family)
+    }
+    if (families.size === 0) this.modelMarks.delete(id)
   }
 
   /** Live profile-wide entries only — expired marks are dropped on read. */
