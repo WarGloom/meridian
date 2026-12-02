@@ -66,7 +66,7 @@ import { AdmissionHold, parseDrainOptions, type AdmissionReservation } from "./a
 import { DrainBodyError, readDrainBody } from "./drainBody"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, type OAuthUsageSnapshot } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, oauthSnapshotExhaustedBuckets, type OAuthUsageSnapshot } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
@@ -13539,6 +13539,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         mark: modelMark,
         modelScoped: true,
         windows: snapshot.windows,
+        bankedResets: snapshot.bankedResets,
+        exhaustedBuckets: oauthSnapshotExhaustedBuckets(snapshot),
         observedAt,
         stale: snapshot.stale,
         weeklyReservePercent: reservePercent,
@@ -13568,6 +13570,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       mark: profileMark,
       modelScoped: false,
       windows: snapshot.windows,
+      bankedResets: snapshot.bankedResets,
+      exhaustedBuckets: oauthSnapshotExhaustedBuckets(snapshot),
       observedAt,
       stale: snapshot.stale,
       weeklyReservePercent: reservePercent,

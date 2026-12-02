@@ -394,9 +394,9 @@ function minorToMajor(amount: number | null | undefined, exponent: number): numb
 }
 
 function normalizeUtilization(raw: number | null | undefined): number | null {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return null
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null
   // OAuth returns 0..100. Normalize to 0..1 to match SDK rate_limit_event.
-  return Math.max(0, raw / 100)
+  return raw / 100
 }
 
 function modelScopedWindowType(limit: RawOAuthLimit): string | null {
@@ -451,7 +451,24 @@ function buildSnapshot(raw: RawOAuthUsageResponse): OAuthUsageSnapshot {
       }
     : null
 
-  return { windows, extraUsage, bankedResets: parseBankedResets(raw.cedar_ember), fetchedAt: Date.now() }
+  const snapshot: OAuthUsageSnapshot = { windows, extraUsage, bankedResets: parseBankedResets(raw.cedar_ember), fetchedAt: Date.now() }
+  const exhausted = parseExhaustedBuckets(raw.cedar_ember)
+  if (exhausted.length > 0) exhaustedBucketsBySnapshot.set(snapshot, exhausted)
+  return snapshot
+}
+
+const exhaustedBucketsBySnapshot = new WeakMap<OAuthUsageSnapshot, readonly string[]>()
+
+/** Buckets the provider's `cedar_ember.exhausted` field explicitly named as exhausted on this reading. */
+export function oauthSnapshotExhaustedBuckets(snapshot: OAuthUsageSnapshot): readonly string[] {
+  return exhaustedBucketsBySnapshot.get(snapshot) ?? []
+}
+
+function parseExhaustedBuckets(resetData: unknown): readonly string[] {
+  if (typeof resetData !== "object" || resetData === null || !("exhausted" in resetData)) return []
+  const raw = (resetData as { exhausted?: unknown }).exhausted
+  if (!Array.isArray(raw)) return []
+  return raw.filter((item): item is string => typeof item === "string" && item.length > 0)
 }
 
 async function readAccessToken(store: CredentialStore): Promise<{ token: string | null; failed: boolean }> {

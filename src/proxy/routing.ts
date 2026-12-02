@@ -622,6 +622,10 @@ export interface QuotaMarkRecoveryInput {
   /** True for a per-model weekly mark; false for a profile-wide mark. */
   modelScoped: boolean
   windows: readonly QuotaRecoveryWindow[]
+  /** Optional grant percentages from `cedar_ember` for buckets like `seven_day_overage_included`. */
+  bankedResets?: { readonly grants: readonly { readonly percentUsed?: Readonly<Record<string, number>> }[] } | null
+  /** Optional bucket names reported as exhausted in `cedar_ember.exhausted`. */
+  exhaustedBuckets?: readonly string[]
   /** Observation timestamp of the fresh OAuth reading (epoch ms). */
   observedAt: number
   stale?: boolean
@@ -639,7 +643,7 @@ const BENCHED_REFRESH_EXPIRY_MARGIN_MS = 60_000
  * Pure.
  */
 export function canClearQuotaMarkFromUsage(input: QuotaMarkRecoveryInput): boolean {
-  const { mark, modelScoped, windows, observedAt, stale, weeklyReservePercent, sdkEntries, now } = input
+  const { mark, modelScoped, windows, bankedResets, exhaustedBuckets, observedAt, stale, weeklyReservePercent, sdkEntries, now } = input
   if (stale) return false
   if (!mark.quota) return false
   if (mark.until <= now) return false
@@ -652,8 +656,23 @@ export function canClearQuotaMarkFromUsage(input: QuotaMarkRecoveryInput): boole
   for (const w of windows) byType.set(w.type, w)
 
   for (const bucket of mark.buckets) {
+    if (exhaustedBuckets?.includes(bucket)) return false
+    if (bucket === "seven_day_overage_included") {
+      const reported = bankedResets?.grants.flatMap(grant => {
+        const percent = grant.percentUsed?.[bucket]
+        return percent === undefined ? [] : [percent]
+      }) ?? []
+      if (reported.length === 0 || reported.some(percent => !Number.isFinite(percent) || percent < 0 || percent >= 100)) {
+        return false
+      }
+      const fableWindow = byType.get("seven_day_fable")
+      if (fableWindow && typeof fableWindow.utilization === "number" && fableWindow.utilization >= 1) {
+        return false
+      }
+      continue
+    }
     const w = byType.get(bucket)
-    if (!w || typeof w.utilization !== "number" || !Number.isFinite(w.utilization) || w.utilization >= 1) {
+    if (!w || typeof w.utilization !== "number" || !Number.isFinite(w.utilization) || w.utilization < 0 || w.utilization >= 1) {
       return false
     }
     if (
