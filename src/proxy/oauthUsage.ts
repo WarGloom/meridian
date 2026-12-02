@@ -153,7 +153,7 @@ export type OAuthUsageError = "no_token" | "rate_limited" | "upstream_error"
  *  public exit goes through `withProvenance`. */
 interface RawUsageResult {
   snapshot: OAuthUsageSnapshot | null
-  readonly freshAllowance?: { readonly startedAt: number; readonly buckets: readonly string[] }
+  readonly freshAllowance?: { readonly startedAt: number; readonly bucket: "seven_day_overage_included" }
   /** Set only when `snapshot` is null. */
   error: OAuthUsageError | null
 }
@@ -448,22 +448,18 @@ function buildSnapshot(raw: RawOAuthUsageResponse): OAuthUsageSnapshot {
   return { windows, extraUsage, bankedResets: parseBankedResets(raw.cedar_ember), fetchedAt: Date.now() }
 }
 
-function availableUsageBuckets(snapshot: OAuthUsageSnapshot, resetData: unknown): string[] {
-  const buckets = snapshot.windows.flatMap(window =>
-    window.utilization !== null && window.utilization < 1 && window.resetsAt !== null && window.resetsAt > snapshot.fetchedAt
-      ? [window.type] : [])
-  const included = "seven_day_overage_included"
+function freshIncludedFableAllowance(snapshot: OAuthUsageSnapshot, resetData: unknown, startedAt: number): RawUsageResult["freshAllowance"] {
+  const bucket = "seven_day_overage_included"
   const reported = snapshot.bankedResets?.grants.flatMap(grant => {
-    const percent = grant.percentUsed?.[included]
+    const percent = grant.percentUsed?.[bucket]
     return percent === undefined ? [] : [percent]
   }) ?? []
-  if (reported.length > 0 && reported.every(percent => percent < 100)
-    && !snapshot.windows.some(window => window.type === "seven_day_fable" && (window.utilization ?? 0) >= 1)) {
-    buckets.push(included)
-  }
+  if (reported.length === 0 || reported.some(percent => percent >= 100)
+    || snapshot.windows.some(window => window.type === "seven_day_fable" && (window.utilization ?? 0) >= 1)) return undefined
   const exhausted = typeof resetData === "object" && resetData !== null && "exhausted" in resetData
     ? resetData.exhausted : undefined
-  return Array.isArray(exhausted) ? buckets.filter(bucket => !exhausted.includes(bucket)) : buckets
+  if (Array.isArray(exhausted) && exhausted.includes(bucket)) return undefined
+  return { startedAt, bucket }
 }
 
 async function readAccessToken(store: CredentialStore): Promise<{ token: string | null; failed: boolean }> {
@@ -1042,10 +1038,8 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       failureByProfile.delete(cacheKey)
       cacheByProfile.set(cacheKey, snapshot)
       logRecovered(cacheKey)
-      return { snapshot, error: null, freshAllowance: {
-        startedAt: upstreamStartedAt,
-        buckets: availableUsageBuckets(snapshot, result.cedar_ember),
-      } }
+      const freshAllowance = freshIncludedFableAllowance(snapshot, result.cedar_ember, upstreamStartedAt)
+      return { snapshot, error: null, ...(freshAllowance ? { freshAllowance } : {}) }
     } catch {
       claudeLog("oauth_usage.fetch_failed", { reason: failureReason })
       return staleOr("exception", "upstream_error", true, { reason: failureReason })
