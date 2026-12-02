@@ -437,7 +437,7 @@ export class ProfileExhaustion {
   }
 
   forget(id: string): void {
-    this.marks.delete(id)
+    this.forgetProfileWide(id)
     this.modelMarks.delete(id)
   }
 
@@ -454,6 +454,17 @@ export class ProfileExhaustion {
     const families = this.modelMarks.get(id)
     families?.delete(family)
     if (families?.size === 0) this.modelMarks.delete(id)
+  }
+
+  clearModelBuckets(id: string, cleared: readonly string[]): void {
+    const families = this.modelMarks.get(id)
+    if (!families) return
+    for (const [family, mark] of families) {
+      if (mark.buckets.length > 0 && mark.buckets.every(bucket => cleared.includes(bucket))) {
+        families.delete(family)
+      }
+    }
+    if (families.size === 0) this.modelMarks.delete(id)
   }
 
   /** Live profile-wide entries only — expired marks are dropped on read. */

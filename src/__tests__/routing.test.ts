@@ -251,7 +251,7 @@ describe("ProfileExhaustion model marks", () => {
 
   it("benches a profile only for the marked model family", () => {
     const ex = new ProfileExhaustion(() => T0)
-    ex.markModel("work", "fable", T0 + 60_000, "rate_limit_error")
+    ex.markModel("work", "fable", T0 + 60_000, "rate_limit_error", { buckets: ["seven_day_overage_included"], quota: true })
     expect(ex.isExhausted("work", "fable")).toBe(true)
     expect(ex.isExhausted("work", "opus")).toBe(false)
     expect(ex.isExhausted("work", "sonnet")).toBe(false)
@@ -270,7 +270,7 @@ describe("ProfileExhaustion model marks", () => {
     let now = T0
     const ex = new ProfileExhaustion(() => now)
     const reset = T0 + 3 * 24 * 60 * 60_000
-    ex.markModel("work", "fable", reset, "rate_limit_error")
+    ex.markModel("work", "fable", reset, "rate_limit_error", { buckets: ["seven_day_overage_included"], quota: true })
     now = reset - 1
     expect(ex.isExhausted("work", "fable")).toBe(true)
     now = reset
@@ -280,17 +280,19 @@ describe("ProfileExhaustion model marks", () => {
 
   it("reports model marks apart from profile-wide ones", () => {
     const ex = new ProfileExhaustion(() => T0)
-    ex.markModel("work", "fable", T0 + 120_000, "rate_limit_error")
-    ex.markModel("work", "fable", T0 + 30_000, "rate_limit_error")
+    ex.markModel("work", "fable", T0 + 120_000, "rate_limit_error", { buckets: ["seven_day_overage_included"], quota: true })
+    ex.markModel("work", "fable", T0 + 30_000, "rate_limit_error", { buckets: ["seven_day_overage_included"], quota: true })
     expect(ex.snapshot()).toEqual([])
     expect(ex.modelSnapshot()).toEqual([{ id: "work", modelFamily: "fable", until: T0 + 120_000, reason: "rate_limit_error" }])
   })
 
-  it("forgets one family or the whole profile", () => {
+  it("clears only the named bucket or forgets the whole profile", () => {
     const ex = new ProfileExhaustion(() => T0)
-    ex.markModel("work", "fable", T0 + 60_000, "rate_limit_error")
-    ex.markModel("work", "opus", T0 + 60_000, "rate_limit_error")
-    ex.forgetModel("work", "fable")
+    ex.markModel("work", "fable", T0 + 60_000, "rate_limit_error", { buckets: ["seven_day_overage_included"], quota: true })
+    ex.markModel("work", "opus", T0 + 60_000, "rate_limit_error", { buckets: ["seven_day_opus"], quota: true })
+    ex.clearModelBuckets("work", ["seven_day_fable"])
+    expect(ex.modelSnapshot().map(e => e.modelFamily)).toEqual(["fable", "opus"])
+    ex.clearModelBuckets("work", ["seven_day_overage_included"])
     expect(ex.modelSnapshot().map(e => e.modelFamily)).toEqual(["opus"])
     ex.forget("work")
     expect(ex.modelSnapshot()).toEqual([])

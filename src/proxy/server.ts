@@ -13496,6 +13496,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   function clearResetProfileHealth(profileId: string, cleared: readonly string[]): void {
     rateLimitStore.clearBuckets(profileId, cleared)
+    priorityExhaustion.clearModelBuckets(profileId, cleared)
     const spent = spentProfiles.get(profileId)
     if (!spent?.diagnosis.reported || !spent.diagnosis.bucket || !cleared.includes(spent.diagnosis.bucket)) return
     const modelFamily = spent.modelFamily
