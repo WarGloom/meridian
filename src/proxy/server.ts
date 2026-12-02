@@ -12766,13 +12766,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   async function refreshQuotaUsage(options: FetchOAuthUsageOpts) {
     const result = await fetchOAuthUsageResult(options)
     const allowance = result.freshAllowance
-    if (!allowance || allowance.buckets.length === 0) return result
+    if (!allowance) return result
     const profileId = options.profileId ?? "default"
-    const newerRejections = rateLimitStore.getAll(profileId).filter(entry =>
-      entry.observedAt >= allowance.startedAt && (entry.status === "rejected" || (entry.utilization ?? 0) >= 1))
-    const recovered = allowance.buckets.filter(bucket =>
-      !newerRejections.some(entry => entry.rateLimitType === bucket))
-    priorityExhaustion.clearModelBuckets(profileId, recovered, allowance.startedAt)
+    const newerRejection = rateLimitStore.get(profileId, allowance.bucket)
+    if (newerRejection && newerRejection.observedAt >= allowance.startedAt
+      && (newerRejection.status === "rejected" || (newerRejection.utilization ?? 0) >= 1)) return result
+    priorityExhaustion.clearModelBuckets(profileId, [allowance.bucket], allowance.startedAt)
     return result
   }
 
