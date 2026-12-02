@@ -153,6 +153,7 @@ export type OAuthUsageError = "no_token" | "rate_limited" | "upstream_error"
  *  public exit goes through `withProvenance`. */
 interface RawUsageResult {
   snapshot: OAuthUsageSnapshot | null
+  readonly freshAllowance?: { readonly startedAt: number; readonly buckets: readonly string[] }
   /** Set only when `snapshot` is null. */
   error: OAuthUsageError | null
 }
@@ -387,9 +388,9 @@ function minorToMajor(amount: number | null | undefined, exponent: number): numb
 }
 
 function normalizeUtilization(raw: number | null | undefined): number | null {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return null
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null
   // OAuth returns 0..100. Normalize to 0..1 to match SDK rate_limit_event.
-  return Math.max(0, raw / 100)
+  return raw / 100
 }
 
 function modelScopedWindowType(limit: RawOAuthLimit): string | null {
@@ -445,6 +446,24 @@ function buildSnapshot(raw: RawOAuthUsageResponse): OAuthUsageSnapshot {
     : null
 
   return { windows, extraUsage, bankedResets: parseBankedResets(raw.cedar_ember), fetchedAt: Date.now() }
+}
+
+function availableUsageBuckets(snapshot: OAuthUsageSnapshot, resetData: unknown): string[] {
+  const buckets = snapshot.windows.flatMap(window =>
+    window.utilization !== null && window.utilization < 1 && window.resetsAt !== null && window.resetsAt > snapshot.fetchedAt
+      ? [window.type] : [])
+  const included = "seven_day_overage_included"
+  const reported = snapshot.bankedResets?.grants.flatMap(grant => {
+    const percent = grant.percentUsed?.[included]
+    return percent === undefined ? [] : [percent]
+  }) ?? []
+  if (reported.length > 0 && reported.every(percent => percent < 100)
+    && !snapshot.windows.some(window => window.type === "seven_day_fable" && (window.utilization ?? 0) >= 1)) {
+    buckets.push(included)
+  }
+  const exhausted = typeof resetData === "object" && resetData !== null && "exhausted" in resetData
+    ? resetData.exhausted : undefined
+  return Array.isArray(exhausted) ? buckets.filter(bucket => !exhausted.includes(bucket)) : buckets
 }
 
 async function readAccessToken(store: CredentialStore): Promise<{ token: string | null; failed: boolean }> {
@@ -941,6 +960,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       }
 
       failureReason = "network_error"
+      const upstreamStartedAt = Date.now()
       let result = await callAnthropic(token, fetchImpl)
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
       if ("__status" in result && result.__status === 401) {
@@ -1022,7 +1042,10 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       failureByProfile.delete(cacheKey)
       cacheByProfile.set(cacheKey, snapshot)
       logRecovered(cacheKey)
-      return { snapshot, error: null }
+      return { snapshot, error: null, freshAllowance: {
+        startedAt: upstreamStartedAt,
+        buckets: availableUsageBuckets(snapshot, result.cedar_ember),
+      } }
     } catch {
       claudeLog("oauth_usage.fetch_failed", { reason: failureReason })
       return staleOr("exception", "upstream_error", true, { reason: failureReason })

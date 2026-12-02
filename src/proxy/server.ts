@@ -64,7 +64,7 @@ import { AdmissionHold, parseDrainOptions, type AdmissionReservation } from "./a
 import { DrainBodyError, readDrainBody } from "./drainBody"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
+import { type FetchOAuthUsageOpts, fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest } from "../sameOrigin"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
@@ -12763,6 +12763,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return c.json({ ...body, ...result.outcome, replayed })
   })
 
+  async function refreshQuotaUsage(options: FetchOAuthUsageOpts) {
+    const result = await fetchOAuthUsageResult(options)
+    const allowance = result.freshAllowance
+    if (!allowance || allowance.buckets.length === 0) return result
+    const profileId = options.profileId ?? "default"
+    const newerRejections = rateLimitStore.getAll(profileId).filter(entry =>
+      entry.observedAt >= allowance.startedAt && (entry.status === "rejected" || (entry.utilization ?? 0) >= 1))
+    const recovered = allowance.buckets.filter(bucket =>
+      !newerRejections.some(entry => entry.rateLimitType === bucket))
+    priorityExhaustion.clearModelBuckets(profileId, recovered, allowance.startedAt)
+    return result
+  }
+
   // --- Subscription Quota ---
   // Returns the most recent SDK-reported quota state for the Claude Max
   // subscription, broken down by rate-limit bucket (five_hour, seven_day,
@@ -12813,10 +12826,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
     const oauth = (resolvedTarget?.type === "claude-max"
       || (profilesList.length === 0 && (!targetProfileId || targetProfileId === "default")))
-      ? await fetchOAuthUsage({
+      ? (await refreshQuotaUsage({
         profileId: targetProfileId ?? undefined,
         claudeConfigDir: resolvedTarget?.env.CLAUDE_CONFIG_DIR,
-      })
+      })).snapshot
       : null
 
     type Bucket = {
@@ -12932,7 +12945,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // not an account at all (a ChatGPT-only instance has none), so it is
       // left out - whatever its error says, since a usage cooldown turns the
       // missing token into `rate_limited`.
-      const [defaultUsage, chatgpt] = await Promise.all([fetchOAuthUsageResult({}), chatGptEntries()])
+      const [defaultUsage, chatgpt] = await Promise.all([refreshQuotaUsage({}), chatGptEntries()])
       const claude = chatGptProfiles && !defaultUsage.snapshot && !defaultUsage.lastGood ? [] : [{
         id: "default",
         isActive: true,
@@ -12970,7 +12983,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         id: p.id,
         isActive: p.id === activeId,
         type,
-        ...toUsageEntry(await fetchOAuthUsageResult({
+        ...toUsageEntry(await refreshQuotaUsage({
           profileId: p.id,
           claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR,
         })),
