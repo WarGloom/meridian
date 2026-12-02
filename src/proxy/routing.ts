@@ -557,6 +557,7 @@ const PER_MODEL_BUCKETS: Record<string, WeeklyModelFamily> = {
   seven_day_opus: "opus",
   seven_day_sonnet: "sonnet",
   seven_day_fable: "fable",
+  seven_day_overage_included: "fable",
 }
 
 /** The model family a per-model weekly bucket limits, or null for any other bucket. */
