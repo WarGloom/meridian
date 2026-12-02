@@ -3955,6 +3955,78 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     expect(capturedEnvs[0]).toContain("prof-work")
   }, 20_000)
 
+  it("lifts a model bench when the confirmed reset lands after the refusal record lapsed", async () => {
+    let now = Date.now()
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      const { app, workDir } = createReauthTestApp()
+      await seedResetCredentials(workDir)
+      rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day_overage_included", utilization: 1, resetsAt: Date.now() + 3 * 24 * 60 * 60_000 })
+      failingModelDirs.set("prof-work", "fable")
+      expect((await postMessages(app, { model: "claude-fable-5-2", content: "fable before lapsed-reset", stream: false })).status).toBe(200)
+      const health = async () => await (await app.fetch(new Request("http://localhost/profiles/health"))).json() as {
+        exhaustedModels: Array<{ id: string; modelFamily: string }>
+        spent: unknown[]
+      }
+      expect((await health()).exhaustedModels.map(entry => [entry.id, entry.modelFamily])).toEqual([["work", "fable"]])
+      now += 7 * 60 * 60_000
+      await seedResetCredentials(workDir)
+      expect(await health()).toMatchObject({ exhaustedModels: [{ id: "work", modelFamily: "fable" }], spent: [] })
+      stubOAuthEndpoints(200, { result: "reset", cleared: ["seven_day_overage_included"] })
+      expect((await resetQuota(app)).status).toBe(200)
+      expect(await health()).toMatchObject({ exhaustedModels: [], spent: [] })
+      failingModelDirs.delete("prof-work")
+      capturedEnvs = []
+      expect((await postMessages(app, { model: "claude-fable-5-2", content: "fable after lapsed-reset", stream: false })).status).toBe(200)
+      expect(capturedEnvs).toHaveLength(1)
+      expect(capturedEnvs[0]).toContain("prof-work")
+    } finally {
+      clock.mockRestore()
+    }
+  }, 20_000)
+
+  it("lifts a model bench when the refusal record was replaced by a later one", async () => {
+    const { app, workDir } = createReauthTestApp()
+    await seedResetCredentials(workDir)
+    rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day_overage_included", utilization: 1, resetsAt: Date.now() + 3 * 24 * 60 * 60_000 }, Date.now() - 1)
+    failingModelDirs.set("prof-work", "fable")
+    expect((await postMessages(app, { model: "claude-fable-5-2", content: "fable before replaced-reset", stream: false })).status).toBe(200)
+    const health = async () => await (await app.fetch(new Request("http://localhost/profiles/health"))).json() as {
+      exhaustedModels: Array<{ id: string; modelFamily: string }>
+    }
+    expect((await health()).exhaustedModels.map(entry => [entry.id, entry.modelFamily])).toEqual([["work", "fable"]])
+    rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt: Date.now() + 24 * 60 * 60_000 })
+    failingDirs.add("prof-work")
+    expect((await postMessages(app, { model: "claude-opus-4-1", content: "weekly refusal after fable", stream: false })).status).toBe(200)
+    const weekly = await healthSnapshots(app)
+    expect(weekly.spent.map(entry => entry.diagnosis.bucket)).toEqual(["seven_day"])
+    expect(weekly.exhausted.map(entry => entry.id)).toEqual(["work"])
+    stubOAuthEndpoints(200, { result: "reset", cleared: ["seven_day_overage_included"] })
+    expect((await resetQuota(app)).status).toBe(200)
+    expect((await health()).exhaustedModels).toEqual([])
+    expect(await healthSnapshots(app)).toEqual(weekly)
+  }, 20_000)
+
+  it("keeps a model bench when the confirmed reset cleared another bucket", async () => {
+    const { app, workDir } = createReauthTestApp()
+    await seedResetCredentials(workDir)
+    rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day_overage_included", utilization: 1, resetsAt: Date.now() + 3 * 24 * 60 * 60_000 })
+    failingModelDirs.set("prof-work", "fable")
+    expect((await postMessages(app, { model: "claude-fable-5-2", content: "fable before unrelated-reset", stream: false })).status).toBe(200)
+    const health = async () => await (await app.fetch(new Request("http://localhost/profiles/health"))).json() as {
+      exhaustedModels: Array<{ id: string; modelFamily: string }>
+    }
+    rateLimitStore.record("work", { status: "allowed", rateLimitType: "seven_day_overage_included", utilization: 0.99 })
+    rateLimitStore.record("work", { status: "rejected", rateLimitType: "five_hour", utilization: 1, resetsAt: Date.now() + 3600_000 })
+    failingDirs.add("prof-work")
+    expect((await postMessages(app, { model: "claude-opus-4-1", content: "session refusal before unrelated reset", stream: false })).status).toBe(200)
+    expect((await healthSnapshots(app)).exhausted.map(entry => entry.id)).toEqual(["work"])
+    stubOAuthEndpoints(200, { result: "reset", cleared: ["five_hour", "seven_day_fable"] })
+    expect((await resetQuota(app)).status).toBe(200)
+    expect(await healthSnapshots(app)).toEqual({ spent: [], exhausted: [] })
+    expect((await health()).exhaustedModels.map(entry => [entry.id, entry.modelFamily])).toEqual([["work", "fable"]])
+  }, 20_000)
+
   it("lifts a profile-wide bench whose refusal named another model's bucket when that bucket is cleared", async () => {
     const { app, workDir } = createReauthTestApp()
     await seedResetCredentials(workDir)

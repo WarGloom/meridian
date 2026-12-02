@@ -2096,8 +2096,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // the account-wide resolution below never reads.
         const modelUntil = model ? findModelCooldownReset(model.bucket, null, windows, now) : null
         if (model && modelUntil !== null) {
-          priorityExhaustion.markModel(profileId, model.family, modelUntil, "rate_limit_error")
-          for (const twin of sharedWith) priorityExhaustion.markModel(twin, model.family, modelUntil, "rate_limit_error")
+          priorityExhaustion.extendModel(profileId, model.bucket, modelUntil)
+          for (const twin of sharedWith) priorityExhaustion.extendModel(twin, model.bucket, modelUntil)
           claudeLog("priority.cooldown_refined", { profile: profileId, until: modelUntil, modelFamily: model.family, source: "oauth_usage", ...(sharedWith.length > 0 ? { sharedWith } : {}) })
         }
         // Sentinel: resolveCooldownUntil falls back to `now + defaultMs` when
@@ -2301,14 +2301,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const bucket = spent.diagnosis.bucket
       const until = findModelCooldownReset(bucket, spent.diagnosis.resetsAt, profileCooldownWindows(candidate), now)
         ?? now + PRIORITY_DEFAULT_COOLDOWN_MS
-      priorityExhaustion.markModel(candidate, modelFamily, until, reason)
+      priorityExhaustion.markModel(candidate, bucket, until, reason)
       // Clients read this to tell a model-only bench from a profile-wide one;
       // the diagnosis alone can name a bucket this refusal was not benched for.
       spent.modelFamily = modelFamily
       claudeLog("priority.exhausted", { profile: candidate, until, reason, modelFamily })
       const twins = await sharedQuotaTwins(candidate)
       for (const twin of twins) {
-        priorityExhaustion.markModel(twin, modelFamily, until, reason)
+        priorityExhaustion.markModel(twin, bucket, until, reason)
         sharedQuota.add(twin)
         claudeLog("priority.exhausted", { profile: twin, until, reason, modelFamily, sharedWith: candidate })
       }
@@ -12386,17 +12386,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   function clearResetProfileHealth(profileId: string, cleared: readonly string[]): void {
     rateLimitStore.clearBuckets(profileId, cleared)
+    priorityExhaustion.clearModelBuckets(profileId, cleared)
     const spent = spentProfiles.get(profileId)
     if (!spent?.diagnosis.reported || !spent.diagnosis.bucket || !cleared.includes(spent.diagnosis.bucket)) return
     spentProfiles.forget(profileId)
-    const modelFamily = spent.modelFamily
-    if (modelFamily) {
-      // Only a refusal from this bucket sets this model mark, so clearing the
-      // bucket clears it exactly. A profile-wide mark came from some other
-      // refusal and stays.
-      priorityExhaustion.forgetModel(profileId, modelFamily)
-      return
-    }
+    if (spent.modelFamily) return
     const now = Date.now()
     const stillRejected = rateLimitStore.getAll(profileId).some(entry =>
       ((entry.status === "rejected" || (entry.utilization ?? 0) >= 1) && (entry.resetsAt === undefined || entry.resetsAt > now))
@@ -12406,7 +12400,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // Longer or non-quota marks may describe a different refusal we cannot identify.
     if (exhausted && isQuotaRefusal(exhausted.reason)
       && exhausted.until <= Math.max(spent.diagnosis.resetsAt ?? 0, now + PRIORITY_DEFAULT_COOLDOWN_MS)) {
-      priorityExhaustion.forget(profileId)
+      priorityExhaustion.forgetProfileWide(profileId)
     }
   }
 
