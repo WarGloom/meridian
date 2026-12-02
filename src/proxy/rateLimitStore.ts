@@ -71,13 +71,25 @@ export function toEpochMs(value: number | undefined): number | undefined {
   return value < MIN_EPOCH_MS ? Math.round(value * 1000) : value
 }
 
-export interface RateLimitEntry extends SDKRateLimitInfo {
+/**
+ * Window names as reported by the Claude Code CLI behind the SDK.
+ *
+ * `seven_day_overage_included` is the included Fable allowance — the CLI's own
+ * label table calls it "Fable limit", and it is the name carried by the live
+ * `rate_limit_event` of a Fable refusal. The pinned SDK types predate it, so
+ * the accepted set is widened here, at the boundary that reads the event,
+ * rather than by loosening the type at every reader.
+ */
+export type RateLimitWindowType = NonNullable<SDKRateLimitInfo["rateLimitType"]> | "seven_day_overage_included"
+
+export interface RateLimitEntry extends Omit<SDKRateLimitInfo, "rateLimitType"> {
+  rateLimitType?: RateLimitWindowType
   /** When this entry was captured (epoch ms). */
   observedAt: number
 }
 
 /** Type discriminator for the entry's bucket key. */
-export type RateLimitBucketKey = NonNullable<SDKRateLimitInfo["rateLimitType"]> | "default"
+export type RateLimitBucketKey = RateLimitWindowType | "default"
 
 class RateLimitStore {
   /** profileId -> (bucket key -> entry). One inner map per configured profile. */
@@ -92,7 +104,7 @@ class RateLimitStore {
    * explicitly so callers (and tests) can control the capture timestamp used
    * for newest-first ordering in {@link getAll}.
    */
-  record(profileId: string, info: SDKRateLimitInfo | undefined | null, observedAt: number = Date.now()): void {
+  record(profileId: string, info: Omit<SDKRateLimitInfo, "rateLimitType"> & { rateLimitType?: RateLimitWindowType } | undefined | null, observedAt: number = Date.now()): void {
     if (!info || typeof info !== "object") return
     const key: RateLimitBucketKey = info.rateLimitType ?? "default"
     let buckets = this.byProfile.get(profileId)

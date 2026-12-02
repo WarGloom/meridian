@@ -174,7 +174,9 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   billing refusals.
 - **A per-model weekly refusal benches only that model.** When Anthropic
   names a per-model weekly bucket (`seven_day_opus`, `seven_day_sonnet`,
-  `seven_day_fable`) for a refused request of that same model family, pool
+  `seven_day_fable`, or `seven_day_overage_included`, the SDK event's name
+  for the included Fable allowance that Claude Code reports as its "Fable
+  limit") for a refused request of that same model family, pool
   routing skips the profile only for requests of that family (the tier
   `mapModelToClaudeModel` sends the request to; Mythos is fable), until that
   bucket's named reset, else its own exhausted window, capped like `seven_day`,
