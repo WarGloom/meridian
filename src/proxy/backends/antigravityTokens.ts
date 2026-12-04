@@ -1,4 +1,4 @@
-import { blocks, renderAgPrompt, type AgBlock, type AgMessage, type AgPromptOptions, type AgPromptOptions, type AgRequest } from './antigravityProtocol'
+import { blocks, renderAgPrompt, type AgBlock, type AgMessage, type AgPromptOptions, type AgRequest } from './antigravityProtocol'
 
 /**
  * ASCII retains byte/4, 2-byte UTF-8 code points (U+0080-U+07FF: Latin Extended,
