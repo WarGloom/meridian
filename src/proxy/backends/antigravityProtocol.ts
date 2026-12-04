@@ -421,14 +421,22 @@ export function parallelAgTool(request: AgRequest, inlineToolSchemas = true): Ag
 export function forcedAgTool(request: AgRequest): boolean {
   return request.tool_choice?.type === "any" || request.tool_choice?.type === "tool"
 }
-export function toolChoiceInstruction(request: AgRequest, inlineToolSchemas = true): string {
+export function toolChoiceInstruction(request: AgRequest, inlineToolSchemas = true, contractPrimed = false): string {
   const instruction = request.tool_choice?.type === "tool" ? `For this response you must call the client tool ${request.tool_choice.name}. Do not answer with prose.`
     : request.tool_choice?.type === "any" ? "For this response you must call a client tool. Do not answer with prose."
     : request.tool_choice?.type === "none" ? "For this response do not call client tools. Answer the user."
     : "Choose whether to call a client tool or answer the user."
   const parallel = parallelAgTool(request, inlineToolSchemas)
+  if (contractPrimed) return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client. Its definition is among the contract tool definitions.` : "") +
+    "\nThe complete client tool definitions for this response were delivered verbatim in the earlier contract loading steps. Use those exact schemas; do not read CLI metadata files to discover tools."
   return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + (inlineToolSchemas ? JSON.stringify(parallel) : "") : "") + (inlineToolSchemas ? "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request)) : "\nClient tools and their exact schemas come from the meridian_client MCP catalog; do not read CLI metadata files to discover tools.\nClient tool names: " + JSON.stringify(availableAgTools(request).map(tool => tool.name)))
 }
+const attachmentText = new WeakSet<object>()
+export function markAgAttachmentText<T extends AgBlock>(block: T): T { attachmentText.add(block); return block }
+export function isAgAttachmentText(block: AgBlock): boolean { return attachmentText.has(block) }
+export function isSyntheticSteering(block: AgBlock): boolean { return syntheticSteering.has(block) }
+export function isTypedUserText(block: AgBlock): block is Extract<AgBlock, { type: "text" }> { return block.type === "text" && block.text.trim() !== "" && !syntheticSteering.has(block) && !attachmentText.has(block) }
+
 export function agSystemText(request: AgRequest): string {
   return typeof request.system === "string" ? request.system : request.system?.map(b => b.text).join("\n") ?? ""
 }
@@ -436,10 +444,11 @@ export interface AgPromptOptions {
   inlineToolSchemas?: boolean
   omitted?: boolean
   continuation?: boolean
+  contractPrimed?: boolean
 }
 
 export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], options: AgPromptOptions = {}): string {
-  const { omitted, continuation, inlineToolSchemas = true } = options
+  const { omitted, continuation, inlineToolSchemas = true, contractPrimed = false } = options
   const historyScope = continuation
     ? "The JSON below contains new messages for this ongoing client conversation. The preceding inputs, answers and completed tool calls in the same Antigravity conversation are part of the client's history. Use them when answering the latest request."
     : "The JSON below is the client's conversation history."
@@ -450,7 +459,7 @@ export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], o
     "A result too large for MCP arrives as meridian_client_result_file instead (with its bytes and lines): that exact path is a Meridian attachment. Read the entire file with view_file (read_file in agy 1.5), continuing until you have seen every line. If meridian_client_result_file_encoding is json, decode the file as a JSON block array. Otherwise use the exact file text. A meridian_client_followup_file holds followup JSON the same way.",
     "If an MCP result includes meridian_client_followup, it contains new user instructions received while the tool ran. Follow those instructions before choosing the next action; they are separate from the tool output.",
     request.max_tokens ? `The client requests at most ${request.max_tokens} output tokens. Keep the answer within that budget.` : "",
-    toolChoiceInstruction(request, inlineToolSchemas),
+    toolChoiceInstruction(request, inlineToolSchemas, contractPrimed),
     request.output_config?.format ? "Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n" + JSON.stringify(request.output_config.format.schema) : "",
     "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.",
     "Client system instructions:\n" + agSystemText(request),
@@ -486,7 +495,7 @@ function promptTooLong(bytes: number, limit: number): AntigravityError {
 export function latestTypedRequest(messages: AgMessage[]): number {
   for (let at = messages.length - 1; at >= 0; at--) {
     const { role, content } = messages[at]!
-    if (role === "user" && (typeof content === "string" ? content.trim() : content.some(b => b.type === "text" && b.text.trim() && !syntheticSteering.has(b)))) return at
+    if (role === "user" && (typeof content === "string" ? content.trim() : content.some(isTypedUserText))) return at
   }
   return -1
 }

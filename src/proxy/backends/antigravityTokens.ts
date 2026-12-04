@@ -1,4 +1,4 @@
-import { blocks, renderAgPrompt, type AgBlock, type AgMessage, type AgPromptOptions, type AgPromptOptions, type AgRequest } from './antigravityProtocol'
+import { blocks, renderAgPrompt, type AgBlock, type AgMessage, type AgPromptOptions, type AgRequest } from './antigravityProtocol'
 
 /** Non-ASCII uses a UTF-8 byte-fallback upper bound; ASCII retains the existing byte/4 estimate. */
 export function agTextTokenWeight(text: string): number {

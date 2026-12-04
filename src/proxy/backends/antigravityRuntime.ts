@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
 import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, blocks, latestTypedRequest, renderAgPrompt, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
-import { agHistoryLimits, planAgHistory } from "./antigravityHistory"
+import { agHistoryLimits, planAgHistory, planAgSplit } from "./antigravityHistory"
 import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { AgStepBudgetError, assertAgStep, fitAgStep, fitsAgStep, type AgStepChange, type AgStepObserver } from "./antigravityStepBudget"
 import { renderAgColdTrim } from "./antigravityColdTrim"
@@ -158,13 +158,24 @@ export class AntigravityRun {
       !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents) {
       const changes: AgStepChange[] = []
       try {
-        const steps = planAgHistory(request, native, this.promptSuffix, limit.bytes, limits.maxSteps, limit.tokens, this.runtime.options.inlineToolSchemas, change => changes.push(change))
+        const steps = planAgHistory(request, native, this.promptSuffix, limit.bytes, limits.maxSteps, limit.tokens, this.runtime.options.inlineToolSchemas, (change: AgStepChange) => changes.push(change))
         if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, this.writtenTokens) + (request.max_tokens ?? 8192) <= contextTokens) {
           changes.forEach(observe)
           return steps
         }
       } catch (error) {
-        if (!(error instanceof AgStepBudgetError)) throw error
+        // A history plan can fail its byte/token guard with either the
+        // step-budget subtype or the general request error. In both cases,
+        // try the lossless current-request split before cold trimming.
+        if (!(error instanceof AgStepBudgetError) && !(error instanceof AntigravityError)) throw error
+        try {
+          const split = planAgSplit(request, native, this.promptSuffix, limit.bytes, limits.maxSteps, limit.tokens, this.restored !== undefined, this.runtime.options.inlineToolSchemas)
+          if (split.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, this.writtenTokens) + (request.max_tokens ?? 8192) <= contextTokens) {
+            return split
+          }
+        } catch (splitError) {
+          if (!(splitError instanceof AgStepBudgetError) && !(splitError instanceof AntigravityError)) throw splitError
+        }
       }
     }
     // Keep the existing cold-window policy when only the context reserve, not
