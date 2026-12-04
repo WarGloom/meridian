@@ -1,4 +1,4 @@
-import { AntigravityError, blocks, type AgMessage, type AgResult } from './antigravityProtocol'
+import { AntigravityError, blocks, type AgBlock, type AgMessage, type AgResult } from './antigravityProtocol'
 import { agTextTokenWeight, estimateAgTextTokens } from './antigravityTokens'
 
 export type AgStepLimit = { readonly bytes: number; readonly tokens: number }
@@ -87,8 +87,13 @@ export function fitAgStep({ messages, render, protect, limit, observe, toolNames
       } })
       continue
     }
-    const content = message.content.slice()
+    let content: AgBlock[] = message.content.slice() as AgBlock[]
+    const originalContent = content.slice()
     const replace = (j: number, block: typeof content[number]) => {
+      // Binary-search probes must each start from the original message. Without
+      // this reset, rejected probes compound their markers and can erase the
+      // head and tail of a tool result before the winning probe is rendered.
+      content = originalContent.slice()
       content[j] = block
       draft[i] = { ...message, content }
       return JSON.stringify(block)
@@ -120,13 +125,17 @@ export function fitAgStep({ messages, render, protect, limit, observe, toolNames
       const encoded = replace(head, tail, marker)
       return { bytes: otherBytes + Buffer.byteLength(encoded), tokens: otherTokens + agTextTokenWeight(encoded) }
     }
-    const smallest = reduce(2)
+    // Keep a meaningful head and tail when several large candidates must be
+    // compacted together. Two characters can destroy the caller's boundary
+    // markers and make the compacted result impossible to identify.
+    const minimumKeep = Math.min(32, text.length - 1)
+    const smallest = reduce(minimumKeep)
     if (smallest === undefined) continue
     count++
     remainingBytes = smallest.bytes
     remainingTokens = smallest.tokens
     if (remainingBytes > limit.bytes || remainingTokens > limit.tokens) continue
-    let low = 2, high = text.length - 1
+    let low = minimumKeep, high = text.length - 1
     while (low < high) {
       const mid = Math.ceil((low + high) / 2)
       const prompt = reduce(mid)
