@@ -167,6 +167,20 @@ describe("planAgSplit", () => {
     expect(loaded.flatMap(part => JSON.parse(part.body)).at(-1)).toEqual(parallelAgTool(request({ tools: named, messages: [{ role: "user", content: "hi" }] })))
   })
 
+  it("keeps compact oversized splits schema-free while retaining names, parallel use, and exact user content", () => {
+    const text = "COMPACT_HEAD " + "content ".repeat(12_000) + " COMPACT_TAIL"
+    const parsed = request({ messages: [{ role: "user", content: text }] })
+    const steps = planAgSplit(parsed, [], "", LIMIT, 12, TOKENS, false, false)
+    expectWithinLimits(steps)
+    expect(steps.some(step => step.startsWith(AG_CONTRACT_PREFIX))).toBe(false)
+    const final = steps.at(-1)!
+    expect(final).not.toContain(JSON.stringify(tools))
+    expect(final).not.toContain('"input_schema"')
+    expect(final).toContain('Client tool names: ["lookup"]')
+    expect(final).toContain("call the meridian_client MCP tool meridian_parallel with {calls:[{name,arguments},...]}")
+    expect(parts(steps, AG_REQUEST_PREFIX, /^Text T1.1 /).map(part => part.body).join("")).toBe(text)
+  })
+
   it("plans nine dense mid-sized text blocks at the default token limit by shrinking anchors", () => {
     const content = Array.from({ length: 9 }, (_, i) => ({ type: "text", text: `BLOCK_${i} ` + "\u6f22".repeat(2100) }))
     const steps = planAgSplit(request({ messages: [{ role: "user", content }] }), [], "", 180_000, 12, 52_000)
