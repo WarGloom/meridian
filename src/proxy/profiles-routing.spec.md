@@ -239,7 +239,11 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   percentage in the provider's grant data (`bankedResets.grants[*].percentUsed`)
   instead of `windows`; a generic `seven_day_fable` row alone does not
   identify that bucket, and a full `seven_day_fable` window or a contradictory
-  `cedar_ember.exhausted` entry prevents lifting.
+  `cedar_ember.exhausted` entry prevents lifting. For `seven_day`, a
+  contradictory `cedar_ember.exhausted` entry or 100% grant usage likewise
+  blocks lifting, while a pre-reading `overageStatus: "rejected"` attached to
+  the same rejected `seven_day` SDK entry does not block recovery once included
+  weekly headroom returns.
 - **Account identity is Meridian's own record, re-read per credential.**
   `GET /api/oauth/profile` supplies the organization name, account and
   organization UUIDs and email; they are kept in `organizations.json` beside

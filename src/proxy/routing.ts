@@ -671,6 +671,9 @@ export function canClearQuotaMarkFromUsage(input: QuotaMarkRecoveryInput): boole
       }
       continue
     }
+    if (bucket === "seven_day" && bankedResets?.grants.some(grant => grant.percentUsed?.seven_day === 100)) {
+      return false
+    }
     const w = byType.get(bucket)
     if (!w || typeof w.utilization !== "number" || !Number.isFinite(w.utilization) || w.utilization < 0 || w.utilization >= 1) {
       return false
@@ -706,7 +709,7 @@ export function canClearQuotaMarkFromUsage(input: QuotaMarkRecoveryInput): boole
       if (isMarkedBucket && liveWindowRejection && entry.observedAt >= observedAt) return false
       continue
     }
-    if (liveOverageRejection) return false
+    if (liveOverageRejection && (!isMarkedBucket || !liveWindowRejection || entry.observedAt >= observedAt)) return false
     if (!liveWindowRejection) continue
     if (!isMarkedBucket || entry.observedAt >= observedAt) return false
   }

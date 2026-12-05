@@ -821,6 +821,23 @@ describe("quota mark recovery metadata and eligibility (#1632)", () => {
       windows,
       sdkEntries: [{ rateLimitType: "five_hour", status: "rejected", utilization: 1, resetsAt: T0 + 1_000, observedAt: T0 }],
     })).toBe(true)
+    // Pre-reading rejected weekly entry carrying overageStatus=rejected does not block once included quota recovers
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      windows,
+      sdkEntries: [{ rateLimitType: "seven_day", status: "rejected", utilization: 1, resetsAt: T0 + 3 * DAY, overageStatus: "rejected", overageResetsAt: T0 + 3 * DAY, observedAt: T0 }],
+    })).toBe(true)
+    // Contradictory cedar_ember.exhausted or 100% grant percentUsed blocks weekly recovery
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      windows,
+      exhaustedBuckets: ["seven_day"],
+    })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      windows,
+      bankedResets: { grants: [{ percentUsed: { seven_day: 100 } }] },
+    })).toBe(false)
   })
 
   it("selects only old-enough, identified quota-benched profiles for low-rate background refresh", () => {
