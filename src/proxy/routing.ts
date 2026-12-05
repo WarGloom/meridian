@@ -309,6 +309,7 @@ export interface ModelExhaustionEntry extends ExhaustionEntry {
 }
 
 type Mark = { until: number; reason: string }
+export type ProfileWideMark = Readonly<Mark> & { readonly weeklyRefusedAt: number | null }
 type ModelMark = Mark & { readonly bucket: string; observedAt: number }
 
 /**
@@ -323,14 +324,35 @@ type ModelMark = Mark & { readonly bucket: string; observedAt: number }
  * refusal from a per-model weekly budget such as `seven_day_fable`.
  */
 export class ProfileExhaustion {
-  private readonly marks = new Map<string, Mark>()
+  private readonly marks = new Map<string, ProfileWideMark>()
   private readonly modelMarks = new Map<string, Map<ClaudeModelFamily, ModelMark>>()
   constructor(private readonly now: () => number = Date.now) {}
 
-  mark(id: string, until: number, reason: string): void {
-    const existing = this.marks.get(id)
-    if (existing && existing.until >= until) return
-    this.marks.set(id, { until, reason })
+  mark(id: string, until: number, reason: string, weeklyRefusedAt: number | null = null): ProfileWideMark {
+    const existing = this.profileWideMark(id)
+    const mark = {
+      until: Math.max(until, existing?.until ?? 0),
+      reason: existing && existing.until >= until ? existing.reason : reason,
+      weeklyRefusedAt: weeklyRefusedAt !== null && existing?.weeklyRefusedAt !== null
+        ? Math.max(weeklyRefusedAt, existing?.weeklyRefusedAt ?? 0) : null,
+    }
+    this.marks.set(id, mark)
+    return mark
+  }
+
+  profileWideMark(id: string): ProfileWideMark | undefined {
+    return this.live(this.marks, id) ? this.marks.get(id) : undefined
+  }
+
+  refineProfileWide(id: string, expected: ProfileWideMark | undefined, until: number, weekly: boolean): boolean {
+    if (this.marks.get(id) !== expected || (expected && expected.until <= this.now()) || (expected?.until ?? 0) >= until) return false
+    this.marks.set(id, { until, reason: "rate_limit_error", weeklyRefusedAt: weekly ? expected?.weeklyRefusedAt ?? null : null })
+    return true
+  }
+
+  clearWeeklyProfileWide(id: string, startedAt: number): void {
+    const mark = this.profileWideMark(id)
+    if (mark?.weeklyRefusedAt != null && mark.weeklyRefusedAt < startedAt) this.marks.delete(id)
   }
 
   markModel(id: string, bucket: string, until: number, reason: string): void {
@@ -412,7 +434,7 @@ export class ProfileExhaustion {
     return out
   }
 
-  private live<K>(marks: Map<K, Mark>, key: K): boolean {
+  private live<K>(marks: Map<K, Readonly<Mark>>, key: K): boolean {
     const entry = marks.get(key)
     if (!entry) return false
     if (entry.until <= this.now()) {

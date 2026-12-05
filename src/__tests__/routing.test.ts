@@ -242,6 +242,26 @@ describe("ProfileExhaustion tracker", () => {
     ex.mark("work", T0 + 30_000, "rate_limit_error")
     expect(ex.snapshot()[0]!.until).toBe(T0 + 120_000)
   })
+
+  it("keeps a newer weekly refusal and ignores refinement of a replaced or cleared mark", () => {
+    const ex = new ProfileExhaustion(() => T0)
+    const first = ex.mark("work", T0 + 120_000, "rate_limit_error", T0)
+    const newer = ex.mark("work", T0 + 90_000, "rate_limit_error", T0 + 2)
+    ex.clearWeeklyProfileWide("work", T0 + 1)
+    ex.refineProfileWide("work", first, T0 + 180_000, true)
+    expect(ex.snapshot()).toEqual([{ id: "work", until: T0 + 120_000, reason: "rate_limit_error" }])
+    ex.clearWeeklyProfileWide("work", T0 + 3)
+    ex.refineProfileWide("work", newer, T0 + 180_000, true)
+    expect(ex.isExhausted("work")).toBe(false)
+  })
+
+  it("does not clear a weekly bench that overlaps an unidentified refusal", () => {
+    const ex = new ProfileExhaustion(() => T0)
+    ex.mark("work", T0 + 120_000, "rate_limit_error", T0)
+    ex.mark("work", T0 + 90_000, "rate_limit_error")
+    ex.clearWeeklyProfileWide("work", T0 + 1)
+    expect(ex.isExhausted("work")).toBe(true)
+  })
 })
 
 describe("ProfileExhaustion model marks", () => {

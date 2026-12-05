@@ -154,6 +154,7 @@ export type OAuthUsageError = "no_token" | "rate_limited" | "upstream_error"
 interface RawUsageResult {
   snapshot: OAuthUsageSnapshot | null
   readonly freshAllowance?: { readonly startedAt: number; readonly bucket: "seven_day_overage_included" }
+  readonly freshWeeklyAllowanceStartedAt?: number
   /** Set only when `snapshot` is null. */
   error: OAuthUsageError | null
 }
@@ -460,6 +461,18 @@ function freshIncludedFableAllowance(snapshot: OAuthUsageSnapshot, resetData: un
     ? resetData.exhausted : undefined
   if (Array.isArray(exhausted) && exhausted.includes(bucket)) return undefined
   return { startedAt, bucket }
+}
+
+function hasFreshWeeklyAllowance(snapshot: OAuthUsageSnapshot, raw: RawOAuthUsageResponse): boolean {
+  const weekly = snapshot.windows.find(window => window.type === "seven_day")
+  if (weekly?.utilization == null || weekly.utilization >= 1) return false
+  const reset = raw.seven_day?.resets_at
+  if (reset != null && (typeof reset !== "string" || weekly.resetsAt === null || weekly.resetsAt <= snapshot.fetchedAt)) return false
+  const resetData = raw.cedar_ember
+  const exhausted = typeof resetData === "object" && resetData !== null && "exhausted" in resetData
+    ? resetData.exhausted : undefined
+  return !(Array.isArray(exhausted) && exhausted.includes("seven_day"))
+    && !snapshot.bankedResets?.grants.some(grant => grant.percentUsed?.seven_day === 100)
 }
 
 async function readAccessToken(store: CredentialStore): Promise<{ token: string | null; failed: boolean }> {
@@ -1039,7 +1052,9 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       cacheByProfile.set(cacheKey, snapshot)
       logRecovered(cacheKey)
       const freshAllowance = freshIncludedFableAllowance(snapshot, result.cedar_ember, upstreamStartedAt)
-      return { snapshot, error: null, ...(freshAllowance ? { freshAllowance } : {}) }
+      return { snapshot, error: null, ...(freshAllowance ? { freshAllowance } : {}),
+        ...(hasFreshWeeklyAllowance(snapshot, result) ? { freshWeeklyAllowanceStartedAt: upstreamStartedAt } : {}),
+      }
     } catch {
       claudeLog("oauth_usage.fetch_failed", { reason: failureReason })
       return staleOr("exception", "upstream_error", true, { reason: failureReason })

@@ -3968,6 +3968,71 @@ describe("re-authenticated profile unbenching (#1385)", () => {
       expect(capturedEnvs).toEqual([expect.stringContaining("prof-" + profile)])
     }
 
+    it.each([
+      ["exact weekly reading", { utilization: 58 }, undefined, "work"],
+      ["missing weekly meter", null, undefined, "personal"],
+      ["invalid weekly percentage", { utilization: -1 }, undefined, "personal"],
+      ["full weekly meter", { utilization: 100 }, undefined, "personal"],
+      ["conflicting weekly exhaustion", { utilization: 58 }, ["seven_day"], "personal"],
+    ] as const)("routes after spent expires with %s", async (_case, sevenDay, exhausted, expectedProfile) => {
+      process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = "never"
+      const { app, workDir } = createReauthTestApp()
+      const resetsAt = now + 3 * 24 * 60 * 60_000
+      rateLimitStore.record("work", {
+        status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt,
+        overageStatus: "rejected", overageResetsAt: resetsAt,
+      })
+      failingDirs.add("prof-work")
+      expect((await post(app, {}, "initial weekly refusal")).status).toBe(200)
+      expect((await healthSnapshots(app)).spent.map(entry => entry.profileId)).toEqual(["work"])
+      failingDirs.delete("prof-work")
+      now += 7 * 60 * 60_000
+      const health = await app.fetch(new Request("http://localhost/profiles/health"))
+      expect(await health.json()).toMatchObject({ spent: [], exhausted: [{ id: "work", until: resetsAt }] })
+      await checkFableRoute(app, "personal")
+
+      await seedResetCredentials(workDir)
+      stubOAuthEndpoints(200, undefined, 200, () => usageReading({ seven_day_overage_included: 0 }, exhausted, {
+        five_hour: { utilization: 18 },
+        seven_day: sevenDay && { ...sevenDay, resets_at: new Date(resetsAt).toISOString() },
+        extra_usage: { is_enabled: true, utilization: 100 },
+      }))
+      expect((await app.fetch(new Request("http://localhost/v1/usage/quota/all"))).status).toBe(200)
+      await checkFableRoute(app, expectedProfile)
+      const quota = await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await quota.json()).toMatchObject({ buckets: expect.arrayContaining([
+        expect.objectContaining({ type: "seven_day", status: "rejected", overageStatus: "rejected" }),
+      ]) })
+    }, 20_000)
+
+    it("keeps a weekly bench when the healthy read started before a newer SDK rejection", async () => {
+      const { app, workDir } = createReauthTestApp()
+      const weekly = { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt: now + 86_400_000 } as const
+      rateLimitStore.record("work", weekly)
+      failingDirs.add("prof-work")
+      expect((await post(app, {}, "weekly refusal before a delayed reading")).status).toBe(200)
+      failingDirs.delete("prof-work")
+      now += 7 * 60 * 60_000
+      await seedResetCredentials(workDir)
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<Response>()
+      stubOAuthEndpoints(200, undefined, 200, () => {
+        entered.resolve()
+        return release.promise
+      })
+      const refresh = app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      try {
+        await entered.promise
+        now += 1
+        rateLimitStore.record("work", weekly)
+      } finally {
+        release.resolve(Response.json({ seven_day: { utilization: 58 } }))
+      }
+      expect((await refresh).status).toBe(200)
+      expect((await app.fetch(new Request("http://localhost/v1/usage/quota/all"))).status).toBe(200)
+      await checkFableRoute(app, "personal")
+    }, 20_000)
+
     for (const path of ["/v1/usage/quota?profile=work", "/v1/usage/quota/all"]) {
       it("restores only the included Fable allowance after a fresh matching reading on " + path, async () => {
         const { app, workDir } = createReauthTestApp()

@@ -221,6 +221,7 @@ import {
   WEEKLY_RESERVE_WINDOW,
   type CooldownWindow,
   type PriorityAssignment,
+  type ProfileWideMark,
   type RoutingMode,
   type WeeklyReserveHold,
   type WeeklyUsageReading,
@@ -1934,9 +1935,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** Tier 2: the authoritative per-account reset from Anthropic's usage
    *  endpoint. Deliberately fire-and-forget — the failover path has already
    *  burned one failed request and must not also wait on a network call.
-   *  `ProfileExhaustion.mark` ignores an `until` that isn't later than the
-   *  existing one, so a late refinement can only EXTEND a cooldown, never
-   *  un-suppress a profile early. A null/failed fetch changes nothing.
+   *  Refinement can extend only the mark it started with. A null/failed
+   *  fetch changes nothing.
    *
    *  Gated on actual exhaustion: a healthy account always has a `five_hour`
    *  window with a future `resetsAt` — that boundary exists regardless of
@@ -1963,9 +1963,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
    *  `stale: true` snapshot (served when a fresh fetch
    *  failed transiently) is not authoritative about the current window, so
    *  it's skipped too — the conservative default is the safer thing to
-   *  leave standing. `sharedWith` are the profiles the refusal also benched
+   *  leave standing. The other entries in `marks` are profiles the refusal also benched
    *  (`quotaSharedWith`): one account, so the refined reset is theirs too. */
-  function refinePriorityCooldown(profileId: string, sharedWith: readonly string[] = [], model?: { bucket: string; family: ClaudeModelFamily }): void {
+  function refinePriorityCooldown(profileId: string, marks: ReadonlyMap<string, ProfileWideMark | undefined>, model?: { bucket: string; family: ClaudeModelFamily }): void {
+    const sharedWith = [...marks.keys()].filter(id => id !== profileId)
     const profiles = getEffectiveProfiles(finalConfig.profiles)
     const target = profiles.find(p => p.id === profileId)
     // Only `claude-max` profiles have credentials this can consult. `api`
@@ -2005,9 +2006,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // version did with its `utilization < 1` guard.
         const until = resolveCooldownUntil(windows, now, 0)
         if (until <= now) return
-        priorityExhaustion.mark(profileId, until, "rate_limit_error")
-        for (const twin of sharedWith) priorityExhaustion.mark(twin, until, "rate_limit_error")
-        claudeLog("priority.cooldown_refined", { profile: profileId, until, source: "oauth_usage", ...(sharedWith.length > 0 ? { sharedWith } : {}) })
+        const weekly = findCooldownReset(windows.filter(window => window.type === "seven_day"), now) !== null
+        let refined = false
+        for (const [id, mark] of marks) {
+          if (priorityExhaustion.refineProfileWide(id, mark, until, weekly)) refined = true
+        }
+        if (refined) claudeLog("priority.cooldown_refined", { profile: profileId, until, source: "oauth_usage", ...(sharedWith.length > 0 ? { sharedWith } : {}) })
       })
       .catch(err => {
         claudeLog("priority.cooldown_refine_failed", {
@@ -2210,22 +2214,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         sharedQuota.add(twin)
         claudeLog("priority.exhausted", { profile: twin, until, reason, modelFamily, sharedWith: candidate })
       }
-      refinePriorityCooldown(candidate, twins, { bucket, family: modelFamily })
+      const marks = new Map([candidate, ...twins].map(id => [id, priorityExhaustion.profileWideMark(id)]))
+      refinePriorityCooldown(candidate, marks, { bucket, family: modelFamily })
       return until
     }
     const until = quotaRefusal
       ? priorityCooldownUntil(candidate, now)
       : now + PRIORITY_DEFAULT_COOLDOWN_MS
-    priorityExhaustion.mark(candidate, until, reason)
+    const weeklyRefusedAt = spent?.diagnosis.reported && spent.diagnosis.bucket === "seven_day" ? spent.at : null
+    const mark = priorityExhaustion.mark(candidate, until, reason, weeklyRefusedAt)
     claudeLog("priority.exhausted", { profile: candidate, until, reason })
     if (!quotaRefusal) return until
     const twins = await sharedQuotaTwins(candidate)
+    const marks = new Map([[candidate, mark]])
     for (const twin of twins) {
-      priorityExhaustion.mark(twin, until, reason)
+      marks.set(twin, priorityExhaustion.mark(twin, until, reason, weeklyRefusedAt))
       sharedQuota.add(twin)
       claudeLog("priority.exhausted", { profile: twin, until, reason, sharedWith: candidate })
     }
-    refinePriorityCooldown(candidate, twins)
+    refinePriorityCooldown(candidate, marks)
     return until
   }
 
@@ -12765,9 +12772,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   async function refreshQuotaUsage(options: FetchOAuthUsageOpts) {
     const result = await fetchOAuthUsageResult(options)
+    const profileId = options.profileId ?? "default"
+    const weeklyStartedAt = result.freshWeeklyAllowanceStartedAt
+    if (weeklyStartedAt !== undefined && (spentProfiles.get(profileId)?.at ?? 0) < weeklyStartedAt) {
+      const weekly = rateLimitStore.get(profileId, "seven_day")
+      if (!weekly || weekly.observedAt < weeklyStartedAt || (weekly.status !== "rejected" && (weekly.utilization ?? 0) < 1)) {
+        priorityExhaustion.clearWeeklyProfileWide(profileId, weeklyStartedAt)
+      }
+    }
     const allowance = result.freshAllowance
     if (!allowance) return result
-    const profileId = options.profileId ?? "default"
     const newerRejection = rateLimitStore.get(profileId, allowance.bucket)
     if (newerRejection && newerRejection.observedAt >= allowance.startedAt
       && (newerRejection.status === "rejected" || (newerRejection.utilization ?? 0) >= 1)) return result
