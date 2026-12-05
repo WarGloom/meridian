@@ -202,6 +202,15 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   and any newer rejection for that bucket. Cache hits, followed snapshots and
   failed reads do not lift the mark. The routes do not clear other marks or
   redeem grants.
+- **Ordinary quota reads can restore account-wide weekly routing.** A new
+  local provider read of the exact included `seven_day` window can lift the
+  queried profile's account-wide mark for a reported `seven_day` refusal.
+  That mark retains its provenance after `spent` expires. A read that starts
+  before a newer refusal, or that lacks valid, non-conflicting headroom for
+  this window, does not lift it. Fable and Extra Usage say nothing about this
+  window. Recovery leaves SDK observations, other marks, assignments, and
+  the Extra Usage routing policy unchanged. A delayed refinement cannot
+  re-create a cleared mark or extend a replacement mark.
 - **Account identity is Meridian's own record, re-read per credential.**
   `GET /api/oauth/profile` supplies the organization name, account and
   organization UUIDs and email; they are kept in `organizations.json` beside
