@@ -342,6 +342,8 @@ elapses. Usage events, discarded forced-tool text, and pre-validation errors
 (such as 401/429/502/503 or 422 structured-output stop collisions) never commit
 the stream; failures before commitment return their real HTTP status and
 `Retry-After` as JSON so upstream gateways can fail over.
+Claude priority-pool attempts skip this hold: their attempt lifecycle already
+commits before any real output (*Participation in the Claude priority pool*).
 
 `MERIDIAN_AGY_STREAM_HOLD_MS` defaults to `45000`, caps at `90000`, and treats
 `0` as disabled (immediate commit); trimmed strings that are empty or not
