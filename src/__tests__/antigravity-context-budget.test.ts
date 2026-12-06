@@ -46,7 +46,7 @@ async function fixture(priming?: string, persist = false, inlineToolSchemas = tr
   if (priming) runtime.childEnv.AGY_FIXTURE_CONTEXT_PRIMING = priming
   const backend = createAntigravityServer({ ...DEFAULT_PROXY_CONFIG, backend: "antigravity" }, runtime)
   cleanup.push(backend.closeBackend, () => rm(directory, { recursive: true, force: true }))
-  const send = (messages: AgMessage[], overrides: object = {}) => backend.app.fetch(new Request("http://local/v1/messages", {
+  const send = (messages: unknown[], overrides: object = {}) => backend.app.fetch(new Request("http://local/v1/messages", {
     method: "POST", body: JSON.stringify({ model: "fixture-model", tools, max_tokens: 128, messages, ...overrides }),
   }))
   const steps = async (): Promise<{ pid: number; prompt: string; agent?: string }[]> =>
