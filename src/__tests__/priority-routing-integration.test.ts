@@ -867,6 +867,46 @@ describe("priority routing", () => {
     }
   })
 
+  it("recovers the OMO fallback chain after agy refuses the tool results for quota", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "meridian-agy-fallback-chain-"))
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const open = () => createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)), statePath: join(dir, "agy.sqlite"), allowToolBridge: true } })
+    const session = "ses_agy_fallback_chain"
+    const headers = trustedOpenCodeTurnHeaders(session, "agy-chain-turn")
+    const tools = [{ name: "lookup", input_schema: { type: "object" } }]
+    let server = open()
+    try {
+      const first = await postMessages(server.app, { headers, model: "claude-sonnet-5-5", effort: "low", thinking: { type: "adaptive" },
+        tools, stream: false, content: "get receipt" })
+      const rawReply = await first.json()
+      expect(first.status, JSON.stringify(rawReply)).toBe(200)
+      const reply = z.object({ content: z.array(z.object({ type: z.literal("tool_use"), id: z.string(), name: z.string(),
+        input: z.record(z.string(), z.unknown()) })).min(1) }).parse(rawReply)
+      const id = reply.content[0]!.id
+      // Meridian restarts while the client runs the tool.
+      await server.closeBackend?.()
+      server = open()
+      const content = [{ role: "user", content: "get receipt" }, { role: "assistant", content: reply.content },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "RATE_LIMIT receipt" }] }] as const
+      // agy consumes the results and refuses them for quota before any output.
+      const refused = await postMessages(server.app, { headers, model: "claude-sonnet-5-5", effort: "low", thinking: { type: "adaptive" },
+        tools, stream: false, content })
+      expect(refused.status, await refused.text()).toBe(429)
+      // OMO runtime fallback moves to the next model within seconds. Fable is
+      // not served by agy, so the complete batch replays on Claude.
+      capturedSdkCalls = []
+      const fallback = await postMessages(server.app, { headers, model: "claude-fable-5-2", tools, stream: false, content })
+      const fallbackBody = await fallback.text()
+      expect(fallback.status, fallbackBody).toBe(200)
+      expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work"])
+      expect(durableRoute(session)).toMatchObject({ profileId: "work" })
+    } finally {
+      await server.closeBackend?.()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it.each(["cancelled", "unknown commit"])("settles cached agy staging after %s", async outcome => {
     process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
     const directory = mkdtempSync(join(tmpdir(), "meridian-agy-stage-cancel-"))

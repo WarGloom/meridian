@@ -87,6 +87,8 @@ export type AgPoolRequest = {
 export function createAntigravityServer(config: ProxyConfig, runtime = new AntigravityRuntime({ ...config.antigravity, maxConcurrent: config.antigravity?.maxConcurrent ?? config.maxConcurrent })): ProxyServer & {
   closeBackend(): Promise<void>; providerStatus(): Promise<ProviderUsage>
   preparePool?(input: AgPoolRequest): Promise<{ readonly slug: AgyClaudeModelSlug; run(lifecycle: AgPoolLifecycle): Promise<Response> } | undefined>
+  /** A response, a recovery or an aborted process is still running from these tool results. */
+  resultsInUse?(ids: readonly string[]): boolean
 } {
   if (config.profiles?.length || config.defaultProfile) throw new Error("Antigravity does not support Claude profile configuration")
   const responses = new AgResponseStore(undefined, undefined, runtime.state)
@@ -130,7 +132,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     // client tool call reached the client is finished history: with no live
     // owner it replays fresh below. A running consumer only needs a retry.
     const resultIds = continuationResults.map(result => result.tool_use_id)
-    const busy = resultIds.some(id => runtime.recoveringTools.has(id)) || runtime.continuesFromResults(resultIds)
+    const busy = runtime.continuesFromResults(resultIds)
     const consumed = resultIds.some(id => runtime.hasConsumedTool(id)) && !runtime.canRetryContinuation(body)
     const replayable = !owners.length && completeToolBatch(body.messages) && resultIds.every(id => runtime.isReplayableResult(id))
     if (busy || (consumed && !replayable)) throw new AntigravityError(busy
@@ -397,10 +399,13 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           const suffix = body.messages.slice(body.messages.findLastIndex(message => message.role === "assistant") + 1)
           const retryable = status === 401 || status === 408 || status === 429 || status === 499 || (status >= 500 && status < 600)
           const consumedResults = suffix.flatMap(blocks).flatMap(block => block.type === "tool_result" ? [block.tool_use_id] : [])
-          if ((retryable || status === 200) && !emittedTool && !runtime.options.allowNativeBrowser && !runtime.options.allowNativeSubagents) {
-            try { for (const id of consumedResults) runtime.rememberReplayableResult(id) }
-            catch (error) { console.error("[antigravity] Replayable tool results could not be recorded:", String(error)) }
-          }
+          // A delivered client tool call may have run without the client
+          // recording it, so it revokes an earlier replayable mark too.
+          try {
+            if (emittedTool) for (const id of consumedResults) runtime.forgetReplayableResult(id)
+            else if ((retryable || status === 200) && !runtime.options.allowNativeBrowser && !runtime.options.allowNativeSubagents)
+              for (const id of consumedResults) runtime.rememberReplayableResult(id)
+          } catch (error) { console.error("[antigravity] Replayable tool results could not be recorded:", String(error)) }
           if (retryable && !emittedTool && !runtime.options.allowNativeBrowser && !runtime.options.allowNativeSubagents && consumedResults.length) {
             try { await runtime.recordInterruptedAfterJoin(body, run.settled) }
             catch (error) { console.error("[antigravity] Interrupted-continuation recovery could not be recorded:", String(error)) }
@@ -670,7 +675,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     return Response.json({ ...payload, ...healthHostname() }, { status: response.status, headers })
   }
   return {
-    app: { fetch }, config, providerStatus, preparePool,
+    app: { fetch }, config, providerStatus, preparePool, resultsInUse: ids => runtime.continuesFromResults(ids),
     initPlugins: () => runtime.initialize(),
     beginDrain: () => { runtime.draining = true },
     forceAbortInFlight: () => { for (const run of runtime.runs.values()) run.abort(new Error("Backend shutting down")) },

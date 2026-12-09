@@ -81,9 +81,11 @@ assistant's complete tool batch exactly, with no duplicates. The durable route
 must have neither an agy assignment nor an open attempt. The client-selected
 Claude route then treats the complete batch as history, not as work to run or
 deliver to agy. The same replay applies to a route with an agy assignment when
-agy cannot take the request, for example after the client switched to a model
-or tier that agy does not serve; otherwise the session stayed in conflict on
-every model. Other owner conflicts return 409 with x-should-retry: false;
+agy cannot take the request, for example after OMO runtime fallback moved the
+turn to a model or tier that agy does not serve; otherwise the session stayed
+in conflict on every model. While an agy response, a recovery or an aborted agy
+process still runs from those results, that replay answers 409 with
+x-should-retry: true instead. Other owner conflicts return 409 with x-should-retry: false;
 durable lookup failures still return 503. Pool enrollment is unchanged.
 
 User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
