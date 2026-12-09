@@ -276,7 +276,12 @@ describe.skipIf(process.platform === 'win32')('Antigravity completed answer HTTP
     expect(await stream.text()).toContain('PRIVATE_RECEIPT')
     expect(hookCalls).toBe(1)
     expect(replacement.runtime.requests.length).toBe(recorded)
-    expect((await replacement.send(body, 'stranger')).status).toBe(409)
-    expect((await replacement.send({ ...body, max_tokens: 200 })).status).toBe(409)
+    // Another scope or a changed request never gets the saved answer. The
+    // completed batch replays fresh instead, which needs the preflight stubbed
+    // to fail above.
+    for (const other of [await replacement.send(body, 'stranger'), await replacement.send({ ...body, max_tokens: 200 })]) {
+      expect(other.status).toBe(503)
+      expect(other.headers.get('x-meridian-response-replayed')).toBeNull()
+    }
   })
 })

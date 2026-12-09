@@ -17,7 +17,7 @@ import { hasValidApiKey } from "../auth"
 import { headerSettingsResponse, healthHostname } from "../../headerSettings"
 import { AG_VALIDATED_CLI_VERSION, AntigravityRuntime, type AntigravityRun } from "./antigravityRuntime"
 import { AgStepBudgetError, type AgStepObserver } from "./antigravityStepBudget"
-import { AntigravityError, AgPoolFailure, forcedAgTool, toolChoiceInstruction, blocks, latestTypedRequest, contractKey, historyKey, sameAgExecutionContract, parseAgRequestWithMeta, resolveAgRequest, type AgBlock, type AgResult, type AgRequest } from "./antigravityProtocol"
+import { AntigravityError, AgPoolFailure, completeToolBatch, forcedAgTool, toolChoiceInstruction, blocks, latestTypedRequest, contractKey, historyKey, sameAgExecutionContract, parseAgRequestWithMeta, resolveAgRequest, type AgBlock, type AgResult, type AgRequest } from "./antigravityProtocol"
 
 const POOL_SESSION_PREFIX = "@meridian/claude-pool/"
 
@@ -30,7 +30,7 @@ function droppedToolHeaders(names: string[]): Record<string, string> {
 
 function errorResponse(error: unknown): Response {
   const e = error instanceof AntigravityError ? error : new AntigravityError(error instanceof Error ? error.message : String(error), 503, "api_error")
-  return Response.json({ type: "error", error: { type: e.type, message: e.message } }, { status: e.status, headers: { ...(e.retryAfter ? { "retry-after": String(e.retryAfter) } : {}), ...(e instanceof AgStepBudgetError ? { "x-should-retry": "false" } : {}) } })
+  return Response.json({ type: "error", error: { type: e.type, message: e.message } }, { status: e.status, headers: { ...(e.retryAfter ? { "retry-after": String(e.retryAfter) } : {}), ...(e.shouldRetry !== undefined ? { "x-should-retry": String(e.shouldRetry) } : {}) } })
 }
 async function readBody(request: Request): Promise<unknown> {
   if (!request.body) throw new AntigravityError("Missing request body")
@@ -119,22 +119,31 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     // Standalone requests still allow a new user turn over completed context.
     const continuationResults = body.meridian_session_key?.startsWith(POOL_SESSION_PREFIX) || owners.length
       || blocks(body.messages.at(-1)!).some(block => block.type === "tool_result") ? results : []
-    if (continuationResults.some(result => runtime.recoveringTools.has(result.tool_use_id)) || (continuationResults.some(result => runtime.hasConsumedTool(result.tool_use_id)) && !runtime.canRetryContinuation(body))) throw new AntigravityError("Antigravity tool result was already consumed; append the subsequent assistant response before continuing", 409)
+    // A consumed complete batch whose consuming response ended before any new
+    // client tool call reached the client is finished history: with no live
+    // owner it replays fresh below. A running consumer only needs a retry.
+    const resultIds = continuationResults.map(result => result.tool_use_id)
+    const busy = resultIds.some(id => runtime.recoveringTools.has(id)) || runtime.continuesFromResults(resultIds)
+    const consumed = resultIds.some(id => runtime.hasConsumedTool(id)) && !runtime.canRetryContinuation(body)
+    const replayable = !owners.length && completeToolBatch(body.messages) && resultIds.every(id => runtime.isReplayableResult(id))
+    if (busy || (consumed && !replayable)) throw new AntigravityError(busy
+      ? "Antigravity tool result was already consumed by a response that is still running; retry after it ends"
+      : "Antigravity tool result was already consumed by a response that this history does not contain, and that response may have requested client tools. Revert the conversation to before these tool results to continue", 409, "invalid_request_error", undefined, busy)
     // A validated complete history is also a stateless recovery request. Only
     // correlate against live processes; never re-execute a tool on the client's behalf.
     if (owners.length) {
       const run = owners[0]!
       if (forceFresh || owners.some(owner => Boolean(owner.request.meridian_session_key?.startsWith(POOL_SESSION_PREFIX))
-        !== Boolean(body.meridian_session_key?.startsWith(POOL_SESSION_PREFIX)))) throw new AntigravityError("Antigravity tool belongs to another execution route", 409)
-      if (run.busy) throw new AntigravityError("Antigravity turn already has an active response", 409)
+        !== Boolean(body.meridian_session_key?.startsWith(POOL_SESSION_PREFIX)))) throw new AntigravityError("Antigravity tool belongs to another execution route", 409, "invalid_request_error", undefined, false)
+      if (run.busy) throw new AntigravityError("Antigravity turn already has an active response", 409, "invalid_request_error", undefined, true)
       if (results.length !== run.delivered.length || results.some(result => !run.delivered.some(call => call.id === result.tool_use_id)) || owners.some(owner => owner !== run) || historyKey(run.history) !== historyKey(body.messages.slice(0, suffixStart))) {
         if (owners.some(owner => owner !== run) || !sameAgExecutionContract(run.request, body) || runtime.options.allowNativeBrowser || runtime.options.allowNativeSubagents) {
-          throw new AntigravityError("Pending Antigravity tool continuation changed its delivered history or tool batch", 409)
+          throw new AntigravityError("Pending Antigravity tool continuation changed its delivered history or tool batch", 409, "invalid_request_error", undefined, false)
         }
         return recoverResults(body, signal, continuationResults, observe, run, "history-replay")
       }
       if (run.contract !== contractKey(body)) {
-        if (!sameAgExecutionContract(run.request, body)) throw new AntigravityError("Pending Antigravity tool continuation changed its model, session or execution controls", 409)
+        if (!sameAgExecutionContract(run.request, body)) throw new AntigravityError("Pending Antigravity tool continuation changed its model, session or execution controls", 409, "invalid_request_error", undefined, false)
         // A fresh official process installs the new MCP catalog and deny hook.
         // The old pending call never receives a result under a changed context.
         return recoverResults(body, signal, continuationResults, observe, run)
@@ -203,8 +212,13 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
       }
       return replayAgAnswer(saved, body.stream === true, adaptationHeaders)
     }
-    if (pool?.witness && !completedAnswers.hasPoolToolWitness(body, scope)) throw new AntigravityError("Antigravity tool delivery proof is missing or expired", 409)
-    if (pool?.replayOnly) throw new AntigravityError("Antigravity response proof is missing or expired", 409)
+    // A saved delivery that contradicts the batch is a conflict. Missing or
+    // expired proof only blocks an incomplete batch: a complete one is finished
+    // client history and, without a live owner, replays fresh.
+    const proof = pool?.witness ? completedAnswers.poolToolWitness(body, scope) : "match"
+    if (proof === "mismatch") throw new AntigravityError("Antigravity tool calls differ from the batch it delivered", 409, "invalid_request_error", undefined, false)
+    if (proof === "missing" && !completeToolBatch(body.messages)) throw new AntigravityError("Antigravity tool delivery proof is missing or expired", 409, "invalid_request_error", undefined, false)
+    if (pool?.replayOnly) throw new AntigravityError("Antigravity response proof is missing or expired", 409, "invalid_request_error", undefined, false)
     if (replayOnly) throw new AntigravityError("No saved response is available for this request", 404, "not_found_error")
     const release = completedAnswers.claim(body, scope, requestId)
     let run: AntigravityRun
@@ -375,7 +389,12 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           // Native actions cannot be proven side-effect-free, so never replay them.
           const suffix = body.messages.slice(body.messages.findLastIndex(message => message.role === "assistant") + 1)
           const retryable = status === 401 || status === 408 || status === 429 || status === 499 || (status >= 500 && status < 600)
-          if (retryable && !emittedTool && !runtime.options.allowNativeBrowser && !runtime.options.allowNativeSubagents && suffix.flatMap(blocks).some(block => block.type === "tool_result")) {
+          const consumedResults = suffix.flatMap(blocks).flatMap(block => block.type === "tool_result" ? [block.tool_use_id] : [])
+          if ((retryable || status === 200) && !emittedTool && !runtime.options.allowNativeBrowser && !runtime.options.allowNativeSubagents) {
+            try { for (const id of consumedResults) runtime.rememberReplayableResult(id) }
+            catch (error) { console.error("[antigravity] Replayable tool results could not be recorded:", String(error)) }
+          }
+          if (retryable && !emittedTool && !runtime.options.allowNativeBrowser && !runtime.options.allowNativeSubagents && consumedResults.length) {
             try { await runtime.recordInterruptedAfterJoin(body, run.settled) }
             catch (error) { console.error("[antigravity] Interrupted-continuation recovery could not be recorded:", String(error)) }
           }

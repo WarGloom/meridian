@@ -6,11 +6,14 @@ export class AntigravityError extends Error {
   readonly status: number
   readonly type: string
   readonly retryAfter: number | undefined
-  constructor(message: string, status = 400, type = "invalid_request_error", retryAfter: number | undefined = status === 429 ? 60 : status === 503 ? 5 : undefined) {
+  /** Sent as `x-should-retry` when known: whether the same request can succeed later. */
+  readonly shouldRetry: boolean | undefined
+  constructor(message: string, status = 400, type = "invalid_request_error", retryAfter: number | undefined = status === 429 ? 60 : status === 503 ? 5 : undefined, shouldRetry?: boolean) {
     super(message)
     this.status = status
     this.type = type
     this.retryAfter = retryAfter
+    this.shouldRetry = shouldRetry
   }
 }
 
@@ -492,6 +495,16 @@ function promptTooLong(bytes: number, limit: number): AntigravityError {
   return new AntigravityError(`prompt is too long: ${bytes} bytes > ${limit} maximum that Antigravity accepts without silently dropping the end of the conversation`)
 }
 /** The newest user message with typed text: the client's current request. */
+/** The trailing results answer exactly the last assistant's tool batch: every call once and nothing else. */
+export function completeToolBatch(messages: AgMessage[]): boolean {
+  const at = messages.findLastIndex(message => message.role === "assistant")
+  if (at < 0) return false
+  const calls = blocks(messages[at]!).flatMap(block => block.type === "tool_use" ? [block.id] : [])
+  const results = messages.slice(at + 1).flatMap(blocks).flatMap(block => block.type === "tool_result" ? [block.tool_use_id] : [])
+  return calls.length > 0 && results.length === calls.length && new Set(results).size === results.length
+    && results.every(id => calls.includes(id))
+}
+
 export function latestTypedRequest(messages: AgMessage[]): number {
   for (let at = messages.length - 1; at >= 0; at--) {
     const { role, content } = messages[at]!

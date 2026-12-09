@@ -705,6 +705,26 @@ export class AntigravityRuntime {
   // Bounded duplicate protection, not a durable or exactly-once execution ledger.
   private readonly consumedTools = new Set<string>()
   readonly recoveringTools = new Set<string>()
+  /** A response is still running from one of these consumed results. */
+  continuesFromResults(ids: readonly string[]): boolean {
+    const wanted = new Set(ids)
+    return [...this.runs.values()].some(run => run.busy
+      && run.history.some(message => blocks(message).some(block => block.type === "tool_result" && wanted.has(block.tool_use_id))))
+  }
+  // Results whose consuming response ended (completed, cancelled or failed
+  // retryably) before any client tool call reached the client. Their batch is
+  // finished history and may replay fresh. Same bound as the consumed guard.
+  private readonly replayableResults = new Set<string>()
+  isReplayableResult(id: string): boolean {
+    const key = createHash("sha256").update(id).digest("hex")
+    return this.replayableResults.has(key) || !!this.state?.get("replayable-results", key, "")
+  }
+  rememberReplayableResult(id: string): void {
+    const key = createHash("sha256").update(id).digest("hex")
+    this.state?.put("replayable-results", key, "", "true", Date.now() + 30 * 60_000, 4096, 1024 * 1024)
+    this.replayableResults.add(key)
+    if (this.replayableResults.size > 4096) this.replayableResults.delete(this.replayableResults.values().next().value!)
+  }
   hasConsumedTool(id: string): boolean { const key = createHash("sha256").update(id).digest("hex"); return this.consumedTools.has(key) || !!this.state?.get("consumed-tools", key, "") }
   rememberConsumedTool(id: string): void {
     // Recovered IDs are client-supplied; retain fixed-size digests, never large strings.

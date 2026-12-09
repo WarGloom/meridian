@@ -179,6 +179,7 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
       expect(runtime.recoveringTools.has(first.content[1]!.id)).toBe(true)
       const competing = await send(continuation(1))
       expect(competing.status).toBe(409)
+      expect(competing.headers.get("x-should-retry")).toBe("true")
       expect(await competing.text()).toContain("already consumed")
       expect(created).toBe(0)
     } finally { release() }
@@ -220,7 +221,13 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
     expect(runtime.canRetryContinuation(parseAgRequest(body))).toBe(false)
     const retry = await send(body)
     expect(retry.status).toBe(409)
+    expect(retry.headers.get("x-should-retry")).toBe("false")
     expect(await retry.text()).toContain("already consumed")
+    // A model switch cannot replay it either: the client may have run the
+    // dropped tool calls.
+    const switched = await send({ ...body, model: "fixture-model-high" })
+    expect(switched.status).toBe(409)
+    expect(switched.headers.get("x-should-retry")).toBe("false")
   })
 
   for (const changeBatch of [false, true]) it(`joins a pending owner before replaying a changed ${changeBatch ? "batch" : "history"}`, async () => {
