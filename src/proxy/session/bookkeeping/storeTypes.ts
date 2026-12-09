@@ -35,6 +35,13 @@ export type PriorityRecoveryStateLookupResult =
 
 export interface PriorityAttemptTurn { turnId: string; issuedAt: number }
 export interface PriorityAttemptClaim { ownerToken: string }
+export interface PriorityAttemptClaimOptions {
+  routeKey: string
+  expectedAssignmentGeneration: PriorityAssignmentGeneration
+  turn?: PriorityAttemptTurn
+  /** The dispatch can only run on the route's current account; it never fails over or promotes. */
+  retainOnly?: boolean
+}
 
 export interface SharedSessionPriorityPublication {
   routeKey: string

@@ -305,7 +305,7 @@ import {
   type TokenUsage,
 } from "./session/lineage"
 import { getConversationFingerprint, getPriorityAssignmentKey } from "./session/fingerprint"
-import { isAgyAssignmentKey } from "./session/bookkeeping/legacyCodec"
+import { isAgyAssignmentKey, supersedesPriorityAttempt } from "./session/bookkeeping/legacyCodec"
 // Re-export for backwards compatibility (existing tests import from here)
 
 import {
@@ -946,6 +946,8 @@ type PriorityDispatchOptions = {
     /** The stored route no longer proves the current mapping generation. */
     readonly forceFreshReplay?: boolean
   }
+  /** Every candidate is the route's current Claude account, so a settled blocker does not stop the claim. */
+  readonly retainAttempt?: boolean
 }
 
 function classifyBookkeepingFailure(error: unknown, message: string, model?: string) {
@@ -2767,6 +2769,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           routeKey: options.durableRoute!.routeKey,
           expectedAssignmentGeneration: options.durableRoute!.expectedGeneration,
           turn: options.claimTurn,
+          retainOnly: options.retainAttempt,
         }), {
           ...sessionGcOptions,
           admissionSignal: options.requestAbortLink?.controller.signal ?? options.context.req.raw.signal,
@@ -3948,6 +3951,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const resultIds = tailResultIds.filter(id => id !== undefined)
         const agyResults = !options.replayStandaloneAgy && resultIds.some(id => id.startsWith("toolu_agy_"))
         const agyConflict = () => c.json({ type: "error", error: { type: "invalid_request_error", message: "Antigravity tool results require their original priority owner" } }, 409, { "x-should-retry": "false" })
+        // Retrying cannot help: only a strictly newer human turn supersedes the blocker.
+        const fencedAttempt = () => c.json({ type: "error", error: { type: "invalid_request_error",
+          message: "The previous response in this conversation was interrupted after it started, and Meridian will not repeat it on another account. Send a new message to continue." } },
+          409, { "x-should-retry": "false" })
         if (agyResults && (!isPoolRouting(routingMode) || options.forcedProfileId || pin !== undefined || !adapterSessionId
           || resultIds.some(id => !id.startsWith("toolu_agy_")))) return agyConflict()
         const routeKey = adapterSessionId && !options.forcedProfileId ? adapter.name + ":" + adapterSessionId : undefined
@@ -4086,6 +4093,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   if (storedAgy && agyRequired) promotionTurn = undefined
                   if (!storedAgy && mapped?.status === "found" && resultIds.length > 0
                     && mapped.session.passthroughToolCallIds?.some(id => resultIds.includes(id))) promotionTurn = undefined
+                  // A durable attempt blocker fences other accounts, not the
+                  // conversation: work that cannot supersede it resumes only the
+                  // retained account (see profiles-routing spec).
+                  if (routeResult.attempt && !supersedesPriorityAttempt(
+                    routeResult.assignment.lastHumanTurnIssuedAt, routeResult.attempt, trustedTurn)) promotionTurn = undefined
                   if (!routeMappingIsCurrent) {
                     // Never resume an unproved mapping generation. Only a fresh,
                     // trusted human-turn proof may atomically repair authority;
@@ -4098,9 +4110,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     }
                     durableRoute = { ...durableRoute, forceFreshReplay: true }
                   }
-                } else if (routeResult.attempt && !trustedTurn) {
+                } else if (routeResult.attempt && !supersedesPriorityAttempt(undefined, routeResult.attempt, trustedTurn)) {
                   // An absent route can still carry a durable uncertain-attempt
-                  // blocker. Missing/invalid identity cannot bypass it.
+                  // blocker and has no retained account to resume. Missing,
+                  // invalid, same or older identity cannot bypass it; only a
+                  // live owner can still settle it.
+                  if (routeResult.attempt.ownerToken === null) return fencedAttempt()
                   return c.json({
                     type: "error",
                     error: { type: "overloaded_error", message: "Durable priority attempt state is unavailable" },
@@ -4241,6 +4256,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 publicationTurn,
                 claimTurn: trustedTurn,
                 durableRoute,
+                retainAttempt: retainOnlyProfile !== undefined && !storedAgy,
                 routing: routingMode,
                 modelFamily,
               })

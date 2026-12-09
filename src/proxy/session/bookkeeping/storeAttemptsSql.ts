@@ -5,9 +5,9 @@ import { readPriorityAssignment } from "./storePrioritySql"
 import { advanceStoreSlot } from "./storeMutationSupport"
 import { withStoreWrite } from "./storeScope"
 import type { DurablePriorityAttempt } from "./legacyCodec"
-import { UUID_PATTERN } from "./legacyCodec"
+import { UUID_PATTERN, supersedesPriorityAttempt } from "./legacyCodec"
 import type { BookkeepingTransaction } from "./types"
-import type { PriorityAttemptClaim, PriorityAttemptTurn } from "./storeTypes"
+import type { PriorityAttemptClaim, PriorityAttemptClaimOptions } from "./storeTypes"
 
 export function writeAttempt(tx: BookkeepingTransaction, route: string, attempt: DurablePriorityAttempt): void {
   tx.run(`INSERT INTO priority_attempts VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(route_key) DO UPDATE SET
@@ -19,9 +19,7 @@ export function writeAttempt(tx: BookkeepingTransaction, route: string, attempt:
     attempt.pendingTurnIssuedAt, attempt.ownerToken, attempt.generationId, attempt.updatedAt)
 }
 
-export function claimPriorityAttempt(directory: string, options: {
-  routeKey: string; expectedAssignmentGeneration: string; turn?: PriorityAttemptTurn
-}): PriorityAttemptClaim | false {
+export function claimPriorityAttempt(directory: string, options: PriorityAttemptClaimOptions): PriorityAttemptClaim | false {
   checkParameters([options.routeKey, options.expectedAssignmentGeneration, options.turn?.turnId ?? null])
   if (!options.routeKey || options.routeKey.length > 512)
     throw new Error("priority attempt requires a bounded route key")
@@ -34,11 +32,14 @@ export function claimPriorityAttempt(directory: string, options: {
     if (lookup.status === "error") throw lookup.error
     if (lookup.generation !== options.expectedAssignmentGeneration) return false
     const previous = lookup.attempt
-    if (previous) {
-      const floor = Math.max(lookup.status === "found" ? lookup.assignment.lastHumanTurnIssuedAt : -1,
-        previous.blockedTurnIssuedAt ?? -1, previous.pendingTurnIssuedAt ?? -1)
-      if (!turn || turn.issuedAt <= floor) return false
-    } else if (Number(tx.get("SELECT value FROM bookkeeping_counts WHERE kind='priority_attempts'")?.value)
+    // A settled blocker fences other accounts, not the conversation: a dispatch
+    // that can only resume the retained account keeps the blocker and proceeds.
+    let retained = false
+    if (previous && !supersedesPriorityAttempt(lookup.status === "found" ? lookup.assignment.lastHumanTurnIssuedAt : undefined,
+      previous, turn)) {
+      if (previous.ownerToken !== null || !options.retainOnly || lookup.status !== "found") return false
+      retained = true
+    } else if (!previous && Number(tx.get("SELECT value FROM bookkeeping_counts WHERE kind='priority_attempts'")?.value)
       >= getMaxPriorityAttemptsLimit()) return false
     let blocked = previous?.blocked ?? false
     let blockedTurnDigest = previous?.blockedTurnDigest ?? null
@@ -53,7 +54,7 @@ export function claimPriorityAttempt(directory: string, options: {
     }
     tx.run("UPDATE schema_meta SET store_meta_version=3")
     writeAttempt(tx, options.routeKey, { blocked, blockedTurnDigest, blockedTurnIssuedAt,
-      pendingTurnDigest: turn?.turnId ?? null, pendingTurnIssuedAt: turn?.issuedAt ?? null,
+      pendingTurnDigest: retained ? null : turn?.turnId ?? null, pendingTurnIssuedAt: retained ? null : turn?.issuedAt ?? null,
       ownerToken, generationId: randomUUID(), updatedAt: Date.now() })
     advanceStoreSlot(tx, `priority-attempt:${options.routeKey}`)
     return { ownerToken }

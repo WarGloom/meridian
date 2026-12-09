@@ -101,6 +101,23 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   claim before returning the validation error. The client can then correct
   and retry the same attested turn. Other validation or runtime errors do
   not by themselves authorize relinquishing the claim.
+- **A durable attempt blocker fences accounts, not the conversation.** The
+  blocker exists so that an exposed turn never runs again on another account.
+  It used to stop every request without a strictly newer attested human turn.
+  OpenCode internal work (background-task wakes, restart notices, a human
+  message followed by synthetic ones) never carries such a turn, so one
+  dropped stream left the conversation answering retryable 503s until a person
+  typed. Now a request that cannot supersede a settled blocker is retain-only:
+  its one candidate is the route's current Claude account, with no failover or
+  failback. Its claim keeps the blocker, and its terminal publication settles
+  the claim without clearing it, so no later request without a newer human
+  turn can move the conversation to another account. A strictly newer trusted human turn still supersedes and clears
+  it. A route with no assignment has no account to retain: it answers 409 with
+  x-should-retry: false and a message to send a new message. A claim held by a
+  live or crashed owner still answers a retryable 503. agy-owned routes never
+  take retain-only claims; a strictly newer trusted human turn supersedes their
+  blocker as on Claude routes, where formerly any agy blocker rejected every
+  later request.
 - **`active+priority`** puts the manually active profile first and the priority
   order behind it, and the active profile **outranks** an existing session
   assignment: here the head moves only because a human or supervisor moved it,

@@ -3,7 +3,7 @@ import type { StoredSessionGeneration, PriorityAssignmentGeneration } from "./le
 import type { ProfileCopyPruneOptions } from "./profileCopies"
 import type {
   SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityRecoveryStateLookupResult,
-  PriorityAttemptTurn, PriorityAttemptClaim,
+  PriorityAttemptClaimOptions, PriorityAttemptClaim,
   PriorityPublicationOptions, SharedSessionAndPriorityAssignmentResult,
   FinalizeSharedSessionAndPriorityAssignmentOptions, RollbackSharedSessionAndPriorityAssignmentOptions,
   RecoverPriorityPublicationRollbackOptions,
@@ -23,9 +23,7 @@ export interface SessionStoreBackend {
   lookupPriorityRecoveryState(directory: string, route: string, mappingKey: string,
     rollbackMappingKey?: string): PriorityRecoveryStateLookupResult
   storeSharedSession(directory: string, ...args: StoreSessionArguments): StoredSessionGeneration | false
-  claimPriorityAttempt(directory: string, options: {
-    routeKey: string; expectedAssignmentGeneration: PriorityAssignmentGeneration; turn?: PriorityAttemptTurn
-  }): PriorityAttemptClaim | false
+  claimPriorityAttempt(directory: string, options: PriorityAttemptClaimOptions): PriorityAttemptClaim | false
   releasePriorityAttempt(directory: string, route: string, token: string): boolean
   blockPriorityAttempt(directory: string, route: string, token: string): boolean
   storeSharedSessionAndPriorityAssignment(directory: string, options: PriorityPublicationOptions):
