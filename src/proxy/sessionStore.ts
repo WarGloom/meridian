@@ -2,7 +2,7 @@ import {
   STORE_META_KEY, STORE_META_VERSION, PRIORITY_STORE_META_VERSION, keyDigest, getStoredSessionGeneration,
   UUID_PATTERN, emptyStoreDocument, parseStoreDocument, serializeLegacyStore,
   agyAssignmentKey, agyAssignmentGeneration, isAgyAssignmentKey, isAgyAssignmentMarker, decodeAgyPriorityAssignment,
-  validatePriorityAssignment,
+  validatePriorityAssignment, supersedesPriorityAttempt,
 } from "./session/bookkeeping/legacyCodec"
 import type {
   StoredSessionGeneration, DurablePriorityAssignment, PriorityAssignmentGeneration,
@@ -88,12 +88,14 @@ import { retainedBookkeepingRuntimeDirectory } from "./session/bookkeeping/runti
 export { setSessionStoreBackendForTest } from "./session/bookkeeping/storeBackend"
 import type {
   SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityAttemptTurn, PriorityAttemptClaim,
+  PriorityAttemptClaimOptions,
   SharedSessionAndPriorityAssignmentOptions, SharedSessionAndPriorityAssignmentResult,
   FinalizeSharedSessionAndPriorityAssignmentOptions, RollbackSharedSessionAndPriorityAssignmentOptions,
   RollbackSharedSessionAndPriorityAssignmentResult, AgyPriorityAssignmentOptions, PriorityPublicationOptions,
 } from "./session/bookkeeping/storeTypes"
 export type {
   SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityAttemptTurn, PriorityAttemptClaim,
+  PriorityAttemptClaimOptions,
   SharedSessionPriorityPublication, SharedSessionAndPriorityAssignmentOptions, SharedSessionAndPriorityAssignmentResult,
   FinalizeSharedSessionAndPriorityAssignmentOptions, RollbackSharedSessionAndPriorityAssignmentOptions,
   RollbackSharedSessionAndPriorityAssignmentResult,
@@ -1378,13 +1380,11 @@ function validatePriorityAttemptTurn(turn: PriorityAttemptTurn | undefined): voi
 /**
  * Reserve one durable route attempt before any SDK work can become exposed.
  * A blocked/crashed attempt can be superseded only by a strictly newer trusted
- * human turn. The prior blocker remains until the newer turn publishes.
+ * human turn. The prior blocker remains until the newer turn publishes. A
+ * retain-only dispatch may run over a settled blocker without clearing it.
  */
-export function claimPriorityAttempt(options: {
-  routeKey: string
-  expectedAssignmentGeneration: PriorityAssignmentGeneration
-  turn?: PriorityAttemptTurn
-}): PriorityAttemptClaim | false | Promise<PriorityAttemptClaim | false> {
+export function claimPriorityAttempt(options: PriorityAttemptClaimOptions):
+  PriorityAttemptClaim | false | Promise<PriorityAttemptClaim | false> {
   const backend = activeStoreBackend()
   if (backend) return backend.claimPriorityAttempt(getSessionStoreDir(), options)
   return (async () => {
@@ -1405,14 +1405,13 @@ export function claimPriorityAttempt(options: {
       const existing = document.meta.version === PRIORITY_STORE_META_VERSION
         ? document.meta.priorityAttempts[options.routeKey]
         : undefined
-      if (existing) {
-        const floor = Math.max(
-          assignment?.lastHumanTurnIssuedAt ?? -1,
-          existing.blockedTurnIssuedAt ?? -1,
-          existing.pendingTurnIssuedAt ?? -1,
-        )
-        if (!options.turn || options.turn.issuedAt <= floor) return false
-      } else if (document.meta.version === PRIORITY_STORE_META_VERSION
+      // A settled blocker fences other accounts, not the conversation: a dispatch
+      // that can only resume the retained account keeps the blocker and proceeds.
+      let retained = false
+      if (existing && !supersedesPriorityAttempt(assignment?.lastHumanTurnIssuedAt, existing, options.turn)) {
+        if (existing.ownerToken !== null || !options.retainOnly || !assignment) return false
+        retained = true
+      } else if (!existing && document.meta.version === PRIORITY_STORE_META_VERSION
         && Object.keys(document.meta.priorityAttempts).length >= getMaxPriorityAttemptsLimit()) {
         return false
       }
@@ -1442,8 +1441,8 @@ export function claimPriorityAttempt(options: {
         blocked,
         blockedTurnDigest,
         blockedTurnIssuedAt,
-        pendingTurnDigest: options.turn?.turnId ?? null,
-        pendingTurnIssuedAt: options.turn?.issuedAt ?? null,
+        pendingTurnDigest: retained ? null : options.turn?.turnId ?? null,
+        pendingTurnIssuedAt: retained ? null : options.turn?.issuedAt ?? null,
         ownerToken,
         generationId: randomUUID(),
         updatedAt: Date.now(),
@@ -1794,7 +1793,12 @@ export function finalizeSharedSessionAndPriorityAssignment(
 
       delete document.meta.priorityRollbackMappings[options.routeKey]
       if (options.attemptOwnerToken !== undefined) {
-        delete document.meta.priorityAttempts[options.routeKey]
+        // A retained-account claim never supersedes its blocker; only a newer human turn clears it.
+        if (attempt?.blocked && attempt.pendingTurnIssuedAt === null) {
+          attempt.ownerToken = null
+          attempt.generationId = randomUUID()
+          attempt.updatedAt = Date.now()
+        } else delete document.meta.priorityAttempts[options.routeKey]
         advanceKeySlot(`priority-attempt:${options.routeKey}`, document.meta)
       }
       assignment.generationId = randomUUID()

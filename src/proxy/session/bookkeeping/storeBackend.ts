@@ -2,7 +2,7 @@ import type { StoredSession, TranscriptLocator } from "./types"
 import type { StoredSessionGeneration, PriorityAssignmentGeneration } from "./legacyCodec"
 import type { ProfileCopyPruneOptions } from "./profileCopies"
 import type {
-  SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityAttemptTurn, PriorityAttemptClaim,
+  SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityAttemptClaimOptions, PriorityAttemptClaim,
   PriorityPublicationOptions, SharedSessionAndPriorityAssignmentResult,
   FinalizeSharedSessionAndPriorityAssignmentOptions, RollbackSharedSessionAndPriorityAssignmentOptions,
   RollbackSharedSessionAndPriorityAssignmentResult, SessionRecoveryInfo, StoreSessionArguments,
@@ -19,9 +19,7 @@ export interface SessionStoreBackend {
   lookupSharedSessionByClaudeIdResult(directory: string, id: string): SharedSessionLookupResult
   lookupPriorityAssignmentResult(directory: string, route: string): PriorityAssignmentLookupResult
   storeSharedSession(directory: string, ...args: StoreSessionArguments): StoredSessionGeneration | false
-  claimPriorityAttempt(directory: string, options: {
-    routeKey: string; expectedAssignmentGeneration: PriorityAssignmentGeneration; turn?: PriorityAttemptTurn
-  }): PriorityAttemptClaim | false
+  claimPriorityAttempt(directory: string, options: PriorityAttemptClaimOptions): PriorityAttemptClaim | false
   releasePriorityAttempt(directory: string, route: string, token: string): boolean
   blockPriorityAttempt(directory: string, route: string, token: string): boolean
   storeSharedSessionAndPriorityAssignment(directory: string, options: PriorityPublicationOptions):

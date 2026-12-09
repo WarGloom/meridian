@@ -2004,8 +2004,11 @@ describe("priority routing", () => {
             input_schema: { type: "object", properties: {} },
           }],
         })
-        expect(replay.status).toBe(503)
-        expect(await replay.text()).toContain("Durable priority attempt state is unavailable")
+        // The route has no retained account, so nothing may run; a retry
+        // cannot change that, only a newer human turn can.
+        expect(replay.status).toBe(409)
+        expect(replay.headers.get("x-should-retry")).toBe("false")
+        expect(await replay.text()).toContain("Send a new message to continue")
         expect(capturedSdkCalls).toHaveLength(1)
 
         const unsignedReplay = await postMessages(createTestApp(), {
@@ -2013,7 +2016,7 @@ describe("priority routing", () => {
           headers: unauthenticatedOpenCodeHeaders(sessionId),
           content: "exposure must fence every retry",
         })
-        expect(unsignedReplay.status).toBe(503)
+        expect(unsignedReplay.status).toBe(409)
         expect(capturedSdkCalls).toHaveLength(1)
 
         const invalidReplay = await postMessages(createTestApp(), {
@@ -2021,7 +2024,7 @@ describe("priority routing", () => {
           headers: unauthenticatedOpenCodeHeaders(sessionId, true),
           content: "exposure must fence every retry",
         })
-        expect(invalidReplay.status).toBe(503)
+        expect(invalidReplay.status).toBe(409)
         expect(capturedSdkCalls).toHaveLength(1)
 
         exposureBeforeFailureDirs = new Map()
@@ -2064,9 +2067,60 @@ describe("priority routing", () => {
       headers,
       content: "internal tool exposure must be single-attempt",
     })
-    expect(replay.status).toBe(503)
-    expect(await replay.text()).toContain("Durable priority attempt state is unavailable")
+    expect(replay.status).toBe(409)
+    expect(replay.headers.get("x-should-retry")).toBe("false")
     expect(capturedSdkCalls).toHaveLength(1)
+  })
+
+  it("resumes only the retained account for work without a newer human turn over a durable blocker", async () => {
+    process.env.PASSTHROUGH = "1"
+    const sessionId = "blocked-route-internal-work"
+    const routeKey = `opencode:${sessionId}`
+    const app = createTestApp()
+    await assignToFallback(app, sessionId, "human-1")
+    failureMessage = SUBSCRIPTION_REFUSAL
+    exposureBeforeFailureDirs = new Map([["prof-personal", "tool"]])
+    const exposed = await postMessages(app, {
+      stream: false,
+      headers: trustedOpenCodeTurnHeaders(sessionId, "human-2"),
+      content: CONTINUED_AFTER_PERSONAL,
+      tools: [{ name: "read", description: "read a file", input_schema: { type: "object", properties: {} } }],
+    })
+    expect(exposed.status).toBe(402)
+    expect(lookupPriorityAssignmentResult(routeKey)).toMatchObject({
+      status: "found", assignment: { profileId: "personal" }, attempt: { blocked: true, ownerToken: null },
+    })
+    exposureBeforeFailureDirs = new Map()
+    capturedSdkCalls = []
+
+    // OpenCode background-task wakes and restart notices carry no attestation.
+    // They used to get a retryable 503 forever; now they resume the account.
+    const wake: readonly TestMessage[] = [...CONTINUED_AFTER_PERSONAL, { role: "user", content: "background task finished" }]
+    const internal = await postMessages(app, { stream: false, headers: unauthenticatedOpenCodeHeaders(sessionId), content: wake })
+    const internalBody = await internal.text()
+    expect(internal.status, internalBody).toBe(200)
+    expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-personal"])
+    expect(lookupPriorityAssignmentResult(routeKey)).toMatchObject({
+      status: "found", assignment: { profileId: "personal" }, attempt: { blocked: true, ownerToken: null },
+    })
+
+    // The blocker still fences other accounts: a refusal is not failed over.
+    failureMessage = DEFAULT_FAILURE
+    failingDirs.add("prof-personal")
+    capturedSdkCalls = []
+    const refused = await postMessages(app, { stream: false, headers: unauthenticatedOpenCodeHeaders(sessionId),
+      content: [...wake, { role: "assistant", content: "ok" }, { role: "user", content: "another wake" }] })
+    expect(refused.status).toBe(429)
+    expect(capturedSdkCalls.length).toBeGreaterThan(0)
+    expect(capturedSdkCalls.every(call => call.dir === "/tmp/meridian-test-prof-personal")).toBe(true)
+    failingDirs.delete("prof-personal")
+
+    const newer = await postMessages(app, { stream: false, headers: trustedOpenCodeTurnHeaders(sessionId, "human-3"),
+      content: [...wake, { role: "assistant", content: "ok" }, { role: "user", content: "a newer human turn" }] })
+    expect(newer.status).toBe(200)
+    const cleared = lookupPriorityAssignmentResult(routeKey)
+    if (cleared.status === "error") throw cleared.error
+    expect(cleared.attempt).toBeUndefined()
   })
 
   it("withholds promoted tool terminals until atomic route and mapping publication", async () => {

@@ -112,6 +112,19 @@ export interface DurablePriorityAttempt {
   updatedAt: number
 }
 
+/**
+ * A durable attempt row fences its route until a strictly newer trusted human
+ * turn supersedes it. Both stores and the router share this one rule.
+ */
+export function supersedesPriorityAttempt(
+  lastHumanTurnIssuedAt: number | undefined,
+  attempt: DurablePriorityAttempt,
+  turn: { readonly issuedAt: number } | undefined,
+): boolean {
+  const floor = Math.max(lastHumanTurnIssuedAt ?? -1, attempt.blockedTurnIssuedAt ?? -1, attempt.pendingTurnIssuedAt ?? -1)
+  return turn !== undefined && turn.issuedAt > floor
+}
+
 export interface SessionStoreMetaV1 {
   version: 1
   /** Fixed hash slots fence absent-key create/delete ABA without unbounded tombstones. */

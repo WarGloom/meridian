@@ -82,6 +82,30 @@ it("runs the same store/priority ledger on JSON and SQLite with exact step resul
     await run("finalize", async () => (await store.finalizeSharedSessionAndPriorityAssignment({ key: "promoted", routeKey: "route",
       expectedMappingGeneration: final.mappingGeneration, expectedAssignmentGeneration: final.assignmentGeneration,
       rollbackMappingKey: "fallback" })))
+    // A settled blocker on a found route admits only retain-only claims, and
+    // their publication keeps it for the next newer human turn.
+    const exposed = await run("exposed claim", async () => (await store.claimPriorityAttempt({ routeKey: "route",
+      expectedAssignmentGeneration: priority("route"), turn: { turnId: "c".repeat(43), issuedAt: 5 } })))
+    if (!exposed) throw new Error("exposed claim fixture")
+    await run("block exposed", async () => (await store.blockPriorityAttempt("route", exposed.ownerToken)))
+    expect(await run("unattested claim fenced", async () => (await store.claimPriorityAttempt({ routeKey: "route",
+      expectedAssignmentGeneration: priority("route") })))).toBe(false)
+    const retained = await run("retained claim", async () => (await store.claimPriorityAttempt({ routeKey: "route",
+      expectedAssignmentGeneration: priority("route"), turn: { turnId: "c".repeat(43), issuedAt: 5 }, retainOnly: true })))
+    if (!retained) throw new Error("retained claim fixture")
+    expect(await run("retained claim while owned", async () => (await store.claimPriorityAttempt({ routeKey: "route",
+      expectedAssignmentGeneration: priority("route"), retainOnly: true })))).toBe(false)
+    const staged = await run("publish retained", async () => (await publish("promoted", "route", retained.ownerToken)))
+    if (!staged) throw new Error("retained publication fixture")
+    expect(await run("finalize retained", async () => (await store.finalizeSharedSessionAndPriorityAssignment({ key: "promoted",
+      routeKey: "route", expectedMappingGeneration: staged.mappingGeneration,
+      expectedAssignmentGeneration: staged.assignmentGeneration, attemptOwnerToken: retained.ownerToken })))).toBe(true)
+    expect(await run("blocker kept", () => store.lookupPriorityAssignmentResult("route"))).toMatchObject({ status: "found",
+      attempt: { blocked: true, blockedTurnIssuedAt: 5, pendingTurnIssuedAt: null, ownerToken: null } })
+    const superseding = await run("newer claim supersedes", async () => (await store.claimPriorityAttempt({ routeKey: "route",
+      expectedAssignmentGeneration: priority("route"), turn: { turnId: "d".repeat(43), issuedAt: 6 } })))
+    if (!superseding) throw new Error("superseding claim fixture")
+    await run("release superseding", async () => (await store.releasePriorityAttempt("route", superseding.ownerToken)))
     await run("attach", async () => (await store.attachSharedTranscriptLocator("promoted", "sdk-promoted",
       { configDir: directory, sessionId: "sdk-promoted" }, mapping("promoted"))))
     await run("pins before eviction", () => store.readSessionTranscriptPins())
