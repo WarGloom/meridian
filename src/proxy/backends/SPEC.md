@@ -104,9 +104,9 @@ The client response keeps the requested Claude ID. The attempt commits before
 any real output and joins failed runs before the dispatcher considers failover.
 The existing completed-answer budget also saves first tool batches without a
 client request ID. Exact paired history can recover the saved owner after a
-restart; it cannot re-execute the tool. Missing proof fails closed.
-The consumed-result guard also covers results followed by a separate user
-message in the same continuation. Changing that message cannot replay the batch.
+restart; it cannot re-execute the tool. Missing proof fails closed for an
+incomplete batch. A complete batch needs no proof; see *Consumed complete
+batches* below.
 
 ## Completed-history recovery
 
@@ -129,6 +129,37 @@ and before another client tool was emitted. Other deterministic failures retain
 the consumed-result conflict. Failure to record the recovery fingerprint logs an
 error but cannot replace the original response status or Retry-After. Successful
 result duplicate guards and response snapshots remain in force; native-capability work is never made replayable this way.
+
+## Consumed complete batches
+
+A consumed result used to stay a 409 until its 30-minute guard expired, unless
+the exact request was retried. The client could not follow the guidance to
+append the subsequent assistant response when it never received it: an
+interrupted stream, a model switch, a Meridian restart or a steering message
+after the results left the session failing on every model, and manual
+compaction failed on the missing delivery proof.
+
+The guard stops two responses from continuing the same results, and it stops
+a replay after the consuming response requested client tools that the client
+may have run without recording them. Meridian now records, per result, when
+the consuming response ended (completed, cancelled or failed with a retryable
+status) before any new client tool call reached the client. Such a result is
+replayable for the same 30 minutes as the guard. A consumed batch replays when
+all of these hold: no response that consumed it is still running and no other
+request is recovering it (otherwise a retryable 409), every result is
+replayable, the trailing results answer exactly the last assistant's tool batch
+(every call once, nothing else), and no live owner holds those calls. The
+replay ignores the exact-request identity of the retry permit, so a model
+switch, a changed system prompt or a steering message recovers too. It runs the
+complete client history in a fresh process with the results as history.
+Nothing is delivered to an old pending call and no client tool runs again;
+output that the earlier response produced but the client never recorded is
+lost, as for any other replayed history. A deterministic failure or an emitted
+client tool keeps the non-retryable 409, whose message now says to revert to
+before those results, until the guard expires.
+
+Conflicts that a retry cannot fix carry `x-should-retry: false`; conflicts that
+clear when the running response ends carry `x-should-retry: true`.
 
 ## History identity
 

@@ -3962,7 +3962,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const combinedOwner = combinedRoute?.status === "found" ? combinedRoute.assignment : undefined
         const combinedAgy = routeKey && combinedOwner ? decodeAgyPriorityAssignment(routeKey, combinedOwner) : undefined
         if (combinedRoute?.status === "error") return c.json({ type: "error", error: { type: "overloaded_error", message: "Durable priority routing state is unavailable" } }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
-        if (combinedAgy && combinedRoute?.attempt) return agyConflict()
+        const agyAttemptFenced = (owner: { lastHumanTurnIssuedAt: number }, route: typeof combinedRoute) => !!route?.attempt
+          && !supersedesPriorityAttempt(owner.lastHumanTurnIssuedAt, route.attempt, requestMeta.routingTurnIdentity)
+        if (combinedAgy && combinedOwner && agyAttemptFenced(combinedOwner, combinedRoute)) return agyConflict()
         if (isPoolRouting(routingMode) && !options.forcedProfileId && !pin) {
           const effectivePool = getEffectiveProfiles(finalConfig.profiles)
           const pool = resolveClaudePoolOrder({ claudeIds: effectivePool.map(p => p.id), combined: !!antigravity,
@@ -3975,8 +3977,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             const stored = routeResult?.status === "found" ? routeResult.assignment : undefined
             const storedAgy = routeKey && stored ? decodeAgyPriorityAssignment(routeKey, stored) : undefined
             if (stored && isAgyAssignmentKey(stored.mappingKey) && !storedAgy) return agyConflict()
-            const replayStandaloneAgy = agyResults && !storedAgy && routeResult !== undefined && !routeResult.attempt
-              && c.req.path === "/v1/messages" && tailResultIds.length === resultIds.length && (() => {
+            const completeAgyBatch = agyResults && c.req.path === "/v1/messages" && tailResultIds.length === resultIds.length && (() => {
                 const assistant = messages[lastAssistantIndex]
                 if (!assistant || typeof assistant !== "object" || !("content" in assistant) || !Array.isArray(assistant.content)) return false
                 const content: readonly unknown[] = assistant.content
@@ -3986,10 +3987,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 return returned.size === resultIds.length && callIds.length === resultIds.length
                   && new Set(callIds).size === returned.size && callIds.every(id => id !== undefined && returned.has(id))
               })()
-            if ((storedAgy && routeResult?.attempt) || (agyResults && !replayStandaloneAgy && (!storedAgy || !antigravity))) return agyConflict()
+            let replayStandaloneAgy = completeAgyBatch && !storedAgy && routeResult !== undefined && !routeResult.attempt
+            if ((storedAgy && stored && agyAttemptFenced(stored, routeResult)) || (agyResults && !replayStandaloneAgy && (!storedAgy || !antigravity))) return agyConflict()
             const routeTurn = requestMeta.routingTurnIdentity
             const replayOnly = storedAgy !== undefined && !agyResults && (!routeTurn || routeTurn.turnId === stored?.lastHumanTurnDigest)
-            const agyRequired = (agyResults && !replayStandaloneAgy) || replayOnly
+            let agyRequired = (agyResults && !replayStandaloneAgy) || replayOnly
             const adapterBase = adapter.baseName ?? adapter.name
             const effort = readClientEffort({ header: adapterBase === "polytoken" ? undefined : c.req.header("x-opencode-effort"),
               body, currentSystemOverride: true })
@@ -4000,7 +4002,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   retainedSlug: agyRequired ? storedAgy : undefined, requireToolWitness: agyResults, replayOnly,
                   forceFresh: !storedAgy })
               : undefined
-            if (agyRequired && !agy) return agyConflict()
+            if (agyRequired && !agy) {
+              // The owner cannot take this request, for example after the client
+              // switched to a model agy does not serve. A complete batch is
+              // finished client history: replay it on the Claude route.
+              if (!completeAgyBatch) return agyConflict()
+              replayStandaloneAgy = true
+              agyRequired = false
+            }
             const configuredOrder = pool.candidates.filter(candidate => candidate.provider === "claude" || !!agy).map(candidate => candidate.id)
             if (agy && agyRequired && !configuredOrder.includes(AGY_ACCOUNT_ID)) configuredOrder.push(AGY_ACCOUNT_ID)
             const isAgyCandidate = (id: string) => id === AGY_ACCOUNT_ID && !!agy

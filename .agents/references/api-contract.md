@@ -179,7 +179,11 @@ usage without a new model invocation. This cache is separate from OpenAI Respons
 storage and does not change `store: false`. Explicit `idempotency-key` headers or
 `meridian_request_id` body fields additionally enable scoped tool-batch/ordinary-turn
 replay. Reusing an ID for a changed request is 409; consumed/in-progress tool
-results prohibit redelivery of the old call. IDs are bounded and snapshots share
+results prohibit redelivery of the old call. A consumed complete batch whose
+consuming response ended before it delivered a new client tool call, with no
+running consumer and no live owner, replays as history in a fresh process
+(2026-12, owner request: interrupted or model-switched sessions stayed in 409
+on every model). Antigravity 409s state `x-should-retry` when known. IDs are bounded and snapshots share
 the existing answer budget. Native-grant requests are excluded. This is bounded
 request idempotency, not an exactly-once client-tool execution contract; see the
 backend guide and integrations for supported retry boundaries (#1073).

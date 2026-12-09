@@ -67,10 +67,12 @@ can release its claim after a confirmed rollback. Only provider quota refusals
 bench agy. Local capacity and account checks never update quota marks, but can
 shorten the reported pool wait without replacing the last account refusal.
 
-Tool rounds stay with their owner. Validate the paired client results against
-the saved agy delivery witness. Missing or expired proof returns a conflict,
-not a new inference or a Claude retry. A backend transition on a new eligible
-turn replays the full supplied history. Do not mix old and new writers against
+Tool rounds stay with their owner while it can take them. Validate an
+incomplete batch of paired client results against the saved agy delivery
+witness; missing or expired proof returns a conflict, not a new inference or a
+Claude retry. A complete batch needs no witness: it is finished client history
+(see [`antigravity-backend`](backends/SPEC.md)). A backend transition on a new
+eligible turn replays the full supplied history. Do not mix old and new writers against
 a shared store or downgrade with outstanding agy tool rounds.
 
 An unpinned, keyed Claude request to /v1/messages can also make a fresh
@@ -78,7 +80,10 @@ Claude replay when the trailing results are all agy IDs and match the last
 assistant's complete tool batch exactly, with no duplicates. The durable route
 must have neither an agy assignment nor an open attempt. The client-selected
 Claude route then treats the complete batch as history, not as work to run or
-deliver to agy. Other owner conflicts return 409 with x-should-retry: false;
+deliver to agy. The same replay applies to a route with an agy assignment when
+agy cannot take the request, for example after the client switched to a model
+or tier that agy does not serve; otherwise the session stayed in conflict on
+every model. Other owner conflicts return 409 with x-should-retry: false;
 durable lookup failures still return 503. Pool enrollment is unchanged.
 
 User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:

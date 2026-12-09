@@ -1045,7 +1045,7 @@ describe("Antigravity client plugin context changes", () => {
 
 
 describe("Antigravity interrupted tool-result continuations", () => {
-  it("replays an exact cancelled continuation after join without relaxing identity or successful duplicate protection", async () => {
+  it("replays an exact cancelled continuation after join, changed contracts as fresh history, and keeps successful duplicate protection", async () => {
     const { send, runtime } = fixture()
     const request = initial()
     const first = await decode(await send(request))
@@ -1063,8 +1063,12 @@ describe("Antigravity interrupted tool-result continuations", () => {
     expect(runtime.canRetryContinuation(parsed)).toBe(true)
     expect(runtime.runs.size).toBe(0)
     expect(runtime.hasConsumedTool(id)).toBe(true)
+    // The cancelled response delivered no client tool call, so a changed
+    // contract (a model switch, for example) replays the batch as history.
     for (const changed of [{ system: "Changed" }, { max_tokens: 200 }, { model: "fixture-model-high" }, { meridian_session_key: "other" }, { tool_choice: { type: "none" } }]) {
-      expect((await send({ ...continuation, ...changed })).status).toBe(409)
+      const replayed = await send({ ...continuation, ...changed, stream: false })
+      expect(replayed.status).toBe(200)
+      expect(replayed.headers.get("x-meridian-response-replayed")).toBeNull()
     }
     const verify = runtime.verifyAccount.bind(runtime)
     runtime.verifyAccount = async () => { throw new Error("temporary preflight failure") }

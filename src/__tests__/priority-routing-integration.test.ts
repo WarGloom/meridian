@@ -718,12 +718,17 @@ describe("priority routing", () => {
       capturedSdkCalls = []
       const unavailable = await postMessages(server.app, { headers: { ...headers, "x-opencode-thinking": "disabled" },
         model, tools, stream: false, content })
-      expect(unavailable.status).toBe(409)
-      expect(unavailable.headers.get("x-should-retry")).toBe("false")
-      expect(capturedSdkCalls).toEqual([])
+      // agy cannot honor this request, so the complete batch replays as
+      // history on the Claude accounts (which refuse in this fixture) instead
+      // of a permanent owner conflict. The agy route is left unchanged.
+      expect(unavailable.status).toBe(402)
+      expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work", "/tmp/meridian-test-prof-personal"])
+      expect(durableRoute(session)).toMatchObject({ profileId: "agy-account" })
+      capturedSdkCalls = []
       const forged = [content[0], { role: "assistant", content: [{ ...firstCall, input: { key: "not the delivered call" } }] }, content[2]] as const
       const conflict = await postMessages(server.app, { headers, model, thinking: { type: "adaptive" }, tools, stream: false, content: forged })
       expect(conflict.status).toBe(409)
+      expect(conflict.headers.get("x-should-retry")).toBe("false")
       const response = await postMessages(server.app, { headers, model, thinking: { type: "adaptive" }, tools, stream: true, content })
       const stream = await response.text()
       expect(stream).toContain("receipt from the client")
@@ -734,11 +739,16 @@ describe("priority routing", () => {
       server = open()
       const create = spyOn(AntigravityRuntime.prototype, "create")
       try {
+        // The response that consumed the results ended without a new client
+        // tool call, so after a restart the complete batch with a steering
+        // message replays fresh as history instead of a permanent conflict.
         const altered = await postMessages(server.app, { headers, model, thinking: { type: "adaptive" }, tools, stream: false,
           content: [...content, { role: "user", content: "Change direction after these same results" }] })
-        expect(altered.status).toBe(409)
-        expect(await altered.text()).toContain("already consumed")
-        expect(create).not.toHaveBeenCalled()
+        const alteredBody = await altered.text()
+        expect(altered.status, alteredBody).toBe(200)
+        // Any tool call is a new request from the model, never the old call again.
+        expect(alteredBody).not.toContain('"id":"' + id + '"')
+        expect(create).toHaveBeenCalledTimes(1)
       } finally { create.mockRestore() }
       expect(capturedSdkCalls).toEqual([])
     } finally {
@@ -788,6 +798,73 @@ describe("priority routing", () => {
       expect(capturedSdkCalls).toEqual([])
       expect(lookupPriorityAssignmentResult("opencode:ses_agy_coalesced")).toMatchObject({ attempt: { blocked: true } })
     } finally { await server.closeBackend?.() }
+  })
+
+  it("lets a newer human turn supersede an agy route's durable blocker", async () => {
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)) } })
+    try {
+      const session = "ses_agy_blocked_route"
+      const model = "claude-sonnet-5-5"
+      const served = await postMessages(server.app, { headers: trustedOpenCodeTurnHeaders(session, "agy-served"), model, stream: false,
+        content: "SKIP_TOOLS first answer" })
+      expect(served.status, await served.text()).toBe(200)
+      expect(durableRoute(session)).toMatchObject({ profileId: "agy-account" })
+      const partial = await postMessages(server.app, { headers: trustedOpenCodeTurnHeaders(session, "agy-partial"), model, stream: false,
+        content: "COALESCED_QUOTA" })
+      expect(await partial.text()).toContain("Quota exhausted")
+      expect(lookupPriorityAssignmentResult("opencode:" + session)).toMatchObject({ status: "found", attempt: { blocked: true } })
+      // Formerly every later request on this route, new human turns included,
+      // got the owner conflict.
+      const newer = await postMessages(server.app, { headers: trustedOpenCodeTurnHeaders(session, "agy-newer"), model, stream: false,
+        content: "a newer human turn" })
+      expect(newer.status, await newer.text()).toBe(200)
+      const cleared = lookupPriorityAssignmentResult("opencode:" + session)
+      if (cleared.status === "error") throw cleared.error
+      expect(cleared.attempt).toBeUndefined()
+    } finally { await server.closeBackend?.() }
+  })
+
+  it("replays a complete agy batch on Claude after the client switches to a model agy does not serve", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "meridian-agy-model-switch-"))
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)), statePath: join(dir, "agy.sqlite"), allowToolBridge: true } })
+    const session = "ses_agy_model_switch"
+    const headers = trustedOpenCodeTurnHeaders(session, "agy-tool-turn")
+    const tools = [{ name: "lookup", input_schema: { type: "object" } }]
+    try {
+      const first = await postMessages(server.app, { headers, model: "claude-sonnet-5-5", effort: "low", thinking: { type: "adaptive" },
+        tools, stream: false, content: "get receipt" })
+      const rawReply = await first.json()
+      expect(first.status, JSON.stringify(rawReply)).toBe(200)
+      const reply = z.object({ content: z.array(z.object({ type: z.literal("tool_use"), id: z.string(), name: z.string(),
+        input: z.record(z.string(), z.unknown()) })).min(1) }).parse(rawReply)
+      expect(durableRoute(session)).toMatchObject({ profileId: "agy-account" })
+      const id = reply.content[0]!.id
+      expect(id.startsWith("toolu_agy_")).toBe(true)
+      capturedSdkCalls = []
+      capturedReplayPrompt = []
+      // Same human turn, now on Fable: agy cannot serve it. Formerly a
+      // permanent 409 owner conflict on this and every other model.
+      const switched = await postMessages(server.app, { headers, model: "claude-fable-5-2", tools, stream: false, content: [
+        { role: "user", content: "get receipt" }, { role: "assistant", content: reply.content },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "receipt from the client" }] },
+      ] })
+      const switchedBody = await switched.text()
+      expect(switched.status, switchedBody).toBe(200)
+      expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work"])
+      expect(capturedSdkCalls[0]?.resume).toBeUndefined()
+      const replay = capturedReplayPrompt.join("\n")
+      expect(replay).toContain('Recorded tool result: {"tool_use_id":"' + id + '","is_error":false}:\nreceipt from the client')
+      expect(replay).not.toContain('"type":"tool_use"')
+      expect(durableRoute(session)).toMatchObject({ profileId: "work" })
+    } finally {
+      capturedReplayPrompt = undefined
+      await server.closeBackend?.()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it.each(["cancelled", "unknown commit"])("settles cached agy staging after %s", async outcome => {

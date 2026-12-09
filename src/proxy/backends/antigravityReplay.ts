@@ -45,17 +45,18 @@ export class AgCompletedAnswers {
     return 'pool:' + createHash('sha256').update(stable([contractKey(request), exactHistoryKey(request.messages)])).digest('hex')
   }
 
-  hasPoolToolWitness(request: AgRequest, scope: string): boolean {
+  /** Whether the saved agy response for the prior history matches, contradicts or cannot prove the delivered batch. */
+  poolToolWitness(request: AgRequest, scope: string): 'match' | 'mismatch' | 'missing' {
     const index = request.messages.findLastIndex(message => message.role === 'assistant')
     const delivered = request.messages[index]
-    if (!delivered || !blocks(delivered).some(block => block.type === 'tool_use')) return false
+    if (!delivered || !blocks(delivered).some(block => block.type === 'tool_use')) return 'mismatch'
     const prior = { ...request, messages: request.messages.slice(0, index) }
     try {
       const saved = this.store.get(this.key(prior, scope, this.poolRequestId(prior)), scope)
-      if (!Array.isArray(saved.response.content) || saved.response.stop_reason !== 'tool_use') return false
-      return stable(saved.response.content) === stable(blocks(delivered))
+      if (!Array.isArray(saved.response.content) || saved.response.stop_reason !== 'tool_use') return 'mismatch'
+      return stable(saved.response.content) === stable(blocks(delivered)) ? 'match' : 'mismatch'
     } catch (error) {
-      if (error instanceof AntigravityError && error.status === 404) return false
+      if (error instanceof AntigravityError && error.status === 404) return 'missing'
       throw error
     }
   }
@@ -90,7 +91,7 @@ export class AgCompletedAnswers {
     if (this.draining) throw new AntigravityError('Antigravity is shutting down', 503, 'api_error')
     if (!requestId) return () => undefined
     const key = this.key(request, scope, requestId)
-    if (this.active.has(key)) throw new AntigravityError('Request already active', 409)
+    if (this.active.has(key)) throw new AntigravityError('Request already active', 409, 'invalid_request_error', undefined, true)
     if (this.active.size >= 128) throw new AntigravityError('Too many identified requests', 429, 'rate_limit_error')
     const fingerprint = this.fingerprint(request)
     const interrupted = this.state?.get('unfinished-requests', key, scope)
@@ -98,7 +99,7 @@ export class AgCompletedAnswers {
       if (interrupted !== fingerprint && interrupted !== this.fingerprint(request, exactHistoryKey)) {
         throw new AntigravityError('Request ID was reused with a different request', 409)
       }
-      throw new AntigravityError('This request was interrupted by a service restart without a saved response. Its outcome is uncertain. Review client tool history and any external effects before starting a new turn; do not automatically retry with a new request ID.', 409)
+      throw new AntigravityError('This request was interrupted by a service restart without a saved response. Its outcome is uncertain. Review client tool history and any external effects before starting a new turn; do not automatically retry with a new request ID.', 409, 'invalid_request_error', undefined, false)
     }
     // Refuse admission instead of evicting another unresolved recovery guard.
     if (this.state && this.state.records('unfinished-requests').length >= 128) throw new AntigravityError('Unfinished request recovery journal is full; retained guards expire after 30 minutes', 429, 'rate_limit_error')
