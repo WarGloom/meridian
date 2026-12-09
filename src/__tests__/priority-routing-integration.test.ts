@@ -2329,6 +2329,86 @@ describe("priority routing", () => {
     expect(cleared.attempt).toBeUndefined()
   })
 
+  it("refuses a resend of the blocked request on the account where its tool ran", async () => {
+    const sessionId = "blocked-route-same-account-resend"
+    const routeKey = `opencode:${sessionId}`
+    const app = createTestApp()
+    await assignToFallback(app, sessionId, "human-1")
+    failureMessage = SUBSCRIPTION_REFUSAL
+    exposureBeforeFailureDirs = new Map([["prof-personal", "tool"]])
+    const request = { stream: false, headers: trustedOpenCodeTurnHeaders(sessionId, "human-2"), content: CONTINUED_AFTER_PERSONAL,
+      tools: [{ name: "read", description: "read a file", input_schema: { type: "object", properties: {} } }] }
+    expect((await postMessages(app, request)).status).toBe(402)
+    expect(lookupPriorityAssignmentResult(routeKey)).toMatchObject({
+      status: "found", assignment: { profileId: "personal" }, attempt: { blocked: true, ownerToken: null },
+    })
+    exposureBeforeFailureDirs = new Map()
+    capturedSdkCalls = []
+    // The client retries the same request, signed or not: the internal tool
+    // already ran once on this account, so nothing may run it again.
+    for (const headers of [request.headers, unauthenticatedOpenCodeHeaders(sessionId)]) {
+      const resent = await postMessages(app, { ...request, headers })
+      expect(resent.status).toBe(409)
+      expect(resent.headers.get("x-should-retry")).toBe("false")
+      expect(await resent.text()).toContain("Send a new message to continue")
+    }
+    expect(capturedSdkCalls).toEqual([])
+  })
+
+  it("refuses retain-only work after the blocked turn exposed on another account", async () => {
+    process.env.MERIDIAN_PRIORITY_FAILBACK = "next-user-turn"
+    process.env.PASSTHROUGH = "1"
+    const sessionId = "blocked-route-other-account"
+    const routeKey = `opencode:${sessionId}`
+    const app = createTestApp()
+    await assignToFallback(app, sessionId, "human-1")
+    failureMessage = SUBSCRIPTION_REFUSAL
+    exposureBeforeFailureDirs = new Map([["prof-work", "tool"]])
+    const headers = trustedOpenCodeTurnHeaders(sessionId, "human-2")
+    const promoted = await postMessages(app, { stream: false, headers, content: CONTINUED_AFTER_PERSONAL })
+    expect(promoted.status).toBe(402)
+    expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work"])
+    expect(lookupPriorityAssignmentResult(routeKey)).toMatchObject({
+      status: "found", assignment: { profileId: "personal" }, attempt: { blocked: true, ownerToken: null },
+    })
+    exposureBeforeFailureDirs = new Map()
+    capturedSdkCalls = []
+    // human-2 produced output on work; it must not run again on personal,
+    // neither resent nor under a later wake.
+    for (const retry of [{ headers, content: CONTINUED_AFTER_PERSONAL },
+      { headers: unauthenticatedOpenCodeHeaders(sessionId), content: [...CONTINUED_AFTER_PERSONAL, { role: "user" as const, content: "background task finished" }] }]) {
+      const refused = await postMessages(app, { stream: false, ...retry })
+      expect(refused.status).toBe(409)
+      expect(refused.headers.get("x-should-retry")).toBe("false")
+    }
+    expect(capturedSdkCalls).toEqual([])
+    const newer = await postMessages(app, { stream: false, headers: trustedOpenCodeTurnHeaders(sessionId, "human-3"),
+      content: [...CONTINUED_AFTER_PERSONAL, { role: "assistant", content: "ok" }, { role: "user", content: "a newer human turn" }] })
+    expect(newer.status).toBe(200)
+  })
+
+  it("settles an attempt owner left by a dead process instead of answering 503 forever", async () => {
+    const sessionId = "blocked-route-dead-owner"
+    const routeKey = `opencode:${sessionId}`
+    const app = createTestApp()
+    await assignToFallback(app, sessionId, "human-1")
+    // A process claimed an attempt and was killed before it could settle it.
+    const before = lookupPriorityAssignmentResult(routeKey)
+    if (before.status === "error") throw before.error
+    const { claimPriorityAttempt } = await import("../proxy/sessionStore")
+    expect(await claimPriorityAttempt({ routeKey, expectedAssignmentGeneration: before.generation })).not.toBe(false)
+    capturedSdkCalls = []
+    const wake = await postMessages(app, { stream: false, headers: unauthenticatedOpenCodeHeaders(sessionId),
+      content: [...CONTINUED_AFTER_PERSONAL, { role: "user", content: "background task finished" }] })
+    expect(wake.status).toBe(409)
+    expect(wake.headers.get("x-should-retry")).toBe("false")
+    expect(capturedSdkCalls).toEqual([])
+    expect(lookupPriorityAssignmentResult(routeKey)).toMatchObject({ status: "found", attempt: { blocked: true, ownerToken: null } })
+    const newer = await postMessages(app, { stream: false, headers: trustedOpenCodeTurnHeaders(sessionId, "human-2"),
+      content: [...CONTINUED_AFTER_PERSONAL, { role: "user", content: "a newer human turn" }] })
+    expect(newer.status).toBe(200)
+  })
+
   it("withholds promoted tool terminals until atomic route and mapping publication", async () => {
     process.env.MERIDIAN_PRIORITY_FAILBACK = "next-user-turn"
     process.env.PASSTHROUGH = "1"

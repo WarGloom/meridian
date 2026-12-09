@@ -37,7 +37,7 @@ export function claimPriorityAttempt(directory: string, options: PriorityAttempt
     let retained = false
     if (previous && !supersedesPriorityAttempt(lookup.status === "found" ? lookup.assignment.lastHumanTurnIssuedAt : undefined,
       previous, turn)) {
-      if (previous.ownerToken !== null || !options.retainOnly || lookup.status !== "found") return false
+      if (previous.ownerToken !== null || options.retainGenerationId !== previous.generationId || lookup.status !== "found") return false
       retained = true
     } else if (!previous && Number(tx.get("SELECT value FROM bookkeeping_counts WHERE kind='priority_attempts'")?.value)
       >= getMaxPriorityAttemptsLimit()) return false
@@ -55,7 +55,7 @@ export function claimPriorityAttempt(directory: string, options: PriorityAttempt
     tx.run("UPDATE schema_meta SET store_meta_version=3")
     writeAttempt(tx, options.routeKey, { blocked, blockedTurnDigest, blockedTurnIssuedAt,
       pendingTurnDigest: retained ? null : turn?.turnId ?? null, pendingTurnIssuedAt: retained ? null : turn?.issuedAt ?? null,
-      ownerToken, generationId: randomUUID(), updatedAt: Date.now() })
+      ownerToken, generationId: retained ? previous!.generationId : randomUUID(), updatedAt: Date.now() })
     advanceStoreSlot(tx, `priority-attempt:${options.routeKey}`)
     return { ownerToken }
   })
@@ -78,10 +78,12 @@ function settle(directory: string, route: string, token: string, block: boolean)
       }
     }
     if (attempt.blocked) {
+      // Releasing a retained claim leaves the blocker it ran under unchanged.
+      const retained = !block && attempt.pendingTurnIssuedAt === null
       attempt.pendingTurnDigest = null
       attempt.pendingTurnIssuedAt = null
       attempt.ownerToken = null
-      attempt.generationId = randomUUID()
+      if (!retained) attempt.generationId = randomUUID()
       attempt.updatedAt = Date.now()
       writeAttempt(tx, route, attempt)
     } else tx.run("DELETE FROM priority_attempts WHERE route_key=?", route)

@@ -1464,7 +1464,7 @@ export function claimPriorityAttempt(options: PriorityAttemptClaimOptions):
       // that can only resume the retained account keeps the blocker and proceeds.
       let retained = false
       if (existing && !supersedesPriorityAttempt(assignment?.lastHumanTurnIssuedAt, existing, options.turn)) {
-        if (existing.ownerToken !== null || !options.retainOnly || !assignment) return false
+        if (existing.ownerToken !== null || options.retainGenerationId !== existing.generationId || !assignment) return false
         retained = true
       } else if (!existing && document.meta.version === PRIORITY_STORE_META_VERSION
         && Object.keys(document.meta.priorityAttempts).length >= getMaxPriorityAttemptsLimit()) {
@@ -1499,7 +1499,7 @@ export function claimPriorityAttempt(options: PriorityAttemptClaimOptions):
         pendingTurnDigest: retained ? null : options.turn?.turnId ?? null,
         pendingTurnIssuedAt: retained ? null : options.turn?.issuedAt ?? null,
         ownerToken,
-        generationId: randomUUID(),
+        generationId: retained ? previous!.generationId : randomUUID(),
         updatedAt: Date.now(),
       }
       advanceKeySlot(`priority-attempt:${options.routeKey}`, document.meta)
@@ -1533,10 +1533,11 @@ async function settlePriorityAttempt(
       attempt.generationId = randomUUID()
       attempt.updatedAt = Date.now()
     } else if (attempt.blocked) {
+      // Releasing a retained claim leaves the blocker it ran under unchanged.
+      if (attempt.pendingTurnIssuedAt !== null) attempt.generationId = randomUUID()
       attempt.pendingTurnDigest = null
       attempt.pendingTurnIssuedAt = null
       attempt.ownerToken = null
-      attempt.generationId = randomUUID()
       attempt.updatedAt = Date.now()
     } else {
       delete document.meta.priorityAttempts[routeKey]
@@ -1851,7 +1852,6 @@ export function finalizeSharedSessionAndPriorityAssignment(
         // A retained-account claim never supersedes its blocker; only a newer human turn clears it.
         if (attempt?.blocked && attempt.pendingTurnIssuedAt === null) {
           attempt.ownerToken = null
-          attempt.generationId = randomUUID()
           attempt.updatedAt = Date.now()
         } else delete document.meta.priorityAttempts[options.routeKey]
         advanceKeySlot(`priority-attempt:${options.routeKey}`, document.meta)

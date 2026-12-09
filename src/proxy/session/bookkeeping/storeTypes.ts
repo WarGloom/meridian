@@ -39,8 +39,13 @@ export interface PriorityAttemptClaimOptions {
   routeKey: string
   expectedAssignmentGeneration: PriorityAssignmentGeneration
   turn?: PriorityAttemptTurn
-  /** The dispatch can only run on the route's current account; it never fails over or promotes. */
-  retainOnly?: boolean
+  /**
+   * The settled blocker's generation that the router verified: this request
+   * extends the blocked request and runs only on the account that request
+   * exposed on, which is the route's account. The claim keeps the blocker and
+   * its generation, so a resend of the blocked request stays fenced.
+   */
+  retainGenerationId?: string
 }
 
 export interface SharedSessionPriorityPublication {

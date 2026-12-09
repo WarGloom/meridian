@@ -483,6 +483,12 @@ const SHUTDOWN_CLEANUP_SLOW_MS = 2_000
 
 interface RequestMeta {
   requestId: string
+  /**
+   * The client session whose in-process and cross-process turn leases this
+   * request holds. No other turn of that session can be live meanwhile, so an
+   * attempt owner token left on its route belongs to a dead process.
+   */
+  sessionTurnLeaseId?: string
   endpoint: string
   queueEnteredAt: number
   sessionQueueWaitMs: number
@@ -946,8 +952,8 @@ type PriorityDispatchOptions = {
     /** The stored route no longer proves the current mapping generation. */
     readonly forceFreshReplay?: boolean
   }
-  /** Every candidate is the route's current Claude account, so a settled blocker does not stop the claim. */
-  readonly retainAttempt?: boolean
+  /** The verified settled blocker this retain-only dispatch runs under (see claimPriorityAttempt). */
+  readonly retainGenerationId?: string
 }
 
 function classifyBookkeepingFailure(error: unknown, message: string, model?: string) {
@@ -1958,6 +1964,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const priorityExhaustion = new ProfileExhaustion()
   const PRIORITY_ASSIGNMENTS_MAX = 5000
   const priorityAssignments = new AssignmentStore(PRIORITY_ASSIGNMENTS_MAX)
+  /**
+   * What this process saw when it blocked a route's attempt: the blocker's
+   * generation, the account the attempt exposed on and the blocked request's
+   * message hashes. A settled blocker admits retain-only work only with this
+   * evidence (profiles-routing spec). Process-local: the store has no field
+   * for it, so after a restart a blocker needs a newer human turn.
+   */
+  const blockedAttemptEvidence = new Map<string, { generationId: string; profileId: string; messageHashes: string[] }>()
+  /** Durable routes with a priority dispatch running in this process. */
+  const liveAttemptRoutes = new Map<string, number>()
   // The per-window reset cap lives in routing.ts (cooldownCapMs): a single
   // constant here is what let a 6-hour bound flatten a weekly reset (#790).
   const PRIORITY_DEFAULT_COOLDOWN_MS = 10 * 60_000
@@ -2549,7 +2565,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   async function streamPriorityDispatch(
     options: PriorityDispatchOptions,
     attemptOwnerToken: string | undefined,
-    settleAttempt: (disposition: "release" | "block") => Promise<boolean>,
+    settleAttempt: (disposition: "release" | "block", exposedOn?: string) => Promise<boolean>,
     start: {
       attempt: number
       inner: Response
@@ -2579,11 +2595,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const { enqueue } = sink
         const isCancelled = () => sink.isCancelled() || requestAbort.controller.signal.aborted
         let activeExposure: PriorityAttemptExposure | null = null
+        let activeCandidate: string | undefined
         let failedUnexpectedly = false
         let settled = false
         const settle = async (disposition: "release" | "block"): Promise<boolean> => {
           if (settled) return true
-          settled = await settleAttempt(disposition)
+          settled = await settleAttempt(disposition, activeCandidate)
           return settled
         }
         let lastInner: Response | null = null
@@ -2596,6 +2613,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // The handed attempt is always relayed: its reader owns the cancel.
             if (!handed && isCancelled()) break
             activeExposure = handed ? start.exposure : { committed: false }
+            activeCandidate = candidate
             const { inner, exposure } = handed
               ? start
               : await runPriorityAttempt(options, attempt, candidate, attemptOwnerToken, requestAbort, activeExposure)
@@ -2762,6 +2780,26 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   async function dispatchPriority(options: PriorityDispatchOptions): Promise<Response> {
+    const route = options.durableRoute?.routeKey
+    if (!route) return dispatchPriorityAttempts(options)
+    liveAttemptRoutes.set(route, (liveAttemptRoutes.get(route) ?? 0) + 1)
+    let left = false
+    const leave = () => {
+      if (left) return
+      left = true
+      const count = (liveAttemptRoutes.get(route) ?? 1) - 1
+      if (count > 0) liveAttemptRoutes.set(route, count)
+      else liveAttemptRoutes.delete(route)
+    }
+    let response: Response
+    try { response = await dispatchPriorityAttempts(options) } catch (error) { leave(); throw error }
+    const completion = responseCompletions.get(response)
+    const tracked = onResponseDone(response, () => { void (completion ?? Promise.resolve()).catch(() => {}).finally(leave) })
+    if (completion) responseCompletions.set(tracked, completion)
+    return tracked
+  }
+
+  async function dispatchPriorityAttempts(options: PriorityDispatchOptions): Promise<Response> {
     let attemptOwnerToken: string | undefined
     if (options.durableRoute && options.publicationTurn) {
       try {
@@ -2769,7 +2807,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           routeKey: options.durableRoute!.routeKey,
           expectedAssignmentGeneration: options.durableRoute!.expectedGeneration,
           turn: options.claimTurn,
-          retainOnly: options.retainAttempt,
+          retainGenerationId: options.retainGenerationId,
         }), {
           ...sessionGcOptions,
           admissionSignal: options.requestAbortLink?.controller.signal ?? options.context.req.raw.signal,
@@ -2792,12 +2830,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
       }
     }
-    const settleAttempt = async (disposition: "release" | "block"): Promise<boolean> => {
+    const settleAttempt = async (disposition: "release" | "block", exposedOn?: string): Promise<boolean> => {
       if (!attemptOwnerToken || !options.durableRoute) return true
+      const routeKey = options.durableRoute.routeKey
       try {
-        return await admitSessionStoreWrite(() => disposition === "block"
-          ? blockPriorityAttempt(options.durableRoute!.routeKey, attemptOwnerToken!)
-          : releasePriorityAttempt(options.durableRoute!.routeKey, attemptOwnerToken!))
+        const settled = await admitSessionStoreWrite(() => disposition === "block"
+          ? blockPriorityAttempt(routeKey, attemptOwnerToken!)
+          : releasePriorityAttempt(routeKey, attemptOwnerToken!))
+        if (settled && disposition === "block") {
+          const blocked = lookupPriorityAssignmentResult(routeKey)
+          if (exposedOn !== undefined && blocked.status !== "error" && blocked.attempt?.blocked && blocked.attempt.ownerToken === null) {
+            blockedAttemptEvidence.delete(routeKey)
+            blockedAttemptEvidence.set(routeKey, { generationId: blocked.attempt.generationId, profileId: exposedOn,
+              messageHashes: computeMessageHashes(Array.isArray(options.body?.messages) ? options.body.messages : []) })
+            if (blockedAttemptEvidence.size > PRIORITY_ASSIGNMENTS_MAX) blockedAttemptEvidence.delete(blockedAttemptEvidence.keys().next().value!)
+          } else blockedAttemptEvidence.delete(routeKey)
+        }
+        return settled
       } catch (error) {
         claudeLog("priority.attempt_settle_failed", {
           routeKey: options.durableRoute.routeKey,
@@ -2848,7 +2897,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       const sniffed = await sniffAccountFailure(inner)
       if (!sniffed.failed || (agyAttempt && !exposure.agyQuota)) {
-        if (agyAttempt && !exposure.finalized && !(await settleAttempt(exposure.committed || exposure.agyPublicationPending ? "block" : "release"))) return unavailableAttemptResponse()
+        if (agyAttempt && !exposure.finalized && !(await settleAttempt(exposure.committed || exposure.agyPublicationPending ? "block" : "release", candidate))) return unavailableAttemptResponse()
         if (options.sessionKey && !options.durableRoute) {
           // Process memory preserves only legacy/keyless new-conversation
           // affinity. Trusted attempts publish authority at the atomic durable
@@ -2896,7 +2945,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // tool side effect even though a non-stream handler ultimately returned
         // an account-shaped error. Never replay that attempt on another account.
         claudeLog("priority.failover_withheld", { profile: candidate, reason: exposure.reason ?? "attempt_exposed" })
-        if (!(await settleAttempt("block"))) return unavailableAttemptResponse()
+        if (!(await settleAttempt("block", candidate))) return unavailableAttemptResponse()
         return sniffed.response
       }
     }
@@ -3953,11 +4002,28 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const agyConflict = () => c.json({ type: "error", error: { type: "invalid_request_error", message: "Antigravity tool results require their original priority owner" } }, 409, { "x-should-retry": "false" })
         // Retrying cannot help: only a strictly newer human turn supersedes the blocker.
         const fencedAttempt = () => c.json({ type: "error", error: { type: "invalid_request_error",
-          message: "The previous response in this conversation was interrupted after it started, and Meridian will not repeat it on another account. Send a new message to continue." } },
+          message: "The previous response in this conversation was interrupted after it started, and Meridian will not run that request again. Send a new message to continue." } },
           409, { "x-should-retry": "false" })
         if (agyResults && (!isPoolRouting(routingMode) || options.forcedProfileId || pin !== undefined || !adapterSessionId
           || resultIds.some(id => !id.startsWith("toolu_agy_")))) return agyConflict()
         const routeKey = adapterSessionId && !options.forcedProfileId ? adapter.name + ":" + adapterSessionId : undefined
+        // This request holds the session's turn leases, so no other turn of it
+        // runs anywhere: an owner token left on the route is from a process that
+        // died mid-attempt. Settle it as a blocker instead of answering a
+        // retryable 503 until a human turn arrives (profiles-routing spec).
+        if (routeKey && requestMeta.sessionTurnLeaseId === adapterSessionId && !liveAttemptRoutes.has(routeKey)) {
+          const stale = lookupPriorityAssignmentResult(routeKey)
+          const token = stale.status === "error" ? null : stale.attempt?.ownerToken ?? null
+          if (token !== null) {
+            blockedAttemptEvidence.delete(routeKey)
+            try {
+              if (await admitSessionStoreWrite(() => blockPriorityAttempt(routeKey, token), sessionGcOptions))
+                claudeLog("priority.attempt_owner_reclaimed", { routeKey })
+            } catch (error) {
+              claudeLog("priority.attempt_owner_reclaim_failed", { routeKey, error: error instanceof Error ? error.message : String(error) })
+            }
+          }
+        }
         const combinedRoute = routeKey && antigravity ? lookupPriorityAssignmentResult(routeKey) : undefined
         const combinedOwner = combinedRoute?.status === "found" ? combinedRoute.assignment : undefined
         const combinedAgy = routeKey && combinedOwner ? decodeAgyPriorityAssignment(routeKey, combinedOwner) : undefined
@@ -4052,6 +4118,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 process.env.MERIDIAN_PRIORITY_FAILBACK ?? getSetting("priorityFailback"),
               )
               let durableRoute: PriorityDispatchOptions["durableRoute"]
+              let retainGenerationId: string | undefined
               let assignment: PriorityAssignment | undefined
               let routeMappingIsCurrent = false
               if (routeKey && routeResult) {
@@ -4102,11 +4169,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   if (storedAgy && agyRequired) promotionTurn = undefined
                   if (!storedAgy && mapped?.status === "found" && resultIds.length > 0
                     && mapped.session.passthroughToolCallIds?.some(id => resultIds.includes(id))) promotionTurn = undefined
-                  // A durable attempt blocker fences other accounts, not the
-                  // conversation: work that cannot supersede it resumes only the
-                  // retained account (see profiles-routing spec).
-                  if (routeResult.attempt && !supersedesPriorityAttempt(
-                    routeResult.assignment.lastHumanTurnIssuedAt, routeResult.attempt, trustedTurn)) promotionTurn = undefined
+                  // A settled blocker fences the blocked request, not the
+                  // conversation: work that extends past that request may
+                  // resume the account it exposed on, if that is the route's
+                  // account (see profiles-routing spec). Anything else waits
+                  // for a newer human turn.
+                  const blocker = routeResult.attempt
+                  if (blocker && !supersedesPriorityAttempt(routeResult.assignment.lastHumanTurnIssuedAt, blocker, trustedTurn)) {
+                    promotionTurn = undefined
+                    if (!storedAgy && blocker.ownerToken === null) {
+                      const evidence = blockedAttemptEvidence.get(routeKey)
+                      const hashes = computeMessageHashes(body.messages)
+                      if (!evidence || evidence.generationId !== blocker.generationId
+                        || evidence.profileId !== routeResult.assignment.profileId
+                        || hashes.length <= evidence.messageHashes.length
+                        || evidence.messageHashes.some((hash, index) => hashes[index] !== hash)) return fencedAttempt()
+                      retainGenerationId = blocker.generationId
+                    }
+                  }
                   if (!routeMappingIsCurrent) {
                     // Never resume an unproved mapping generation. Only a fresh,
                     // trusted human-turn proof may atomically repair authority;
@@ -4265,7 +4345,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 publicationTurn,
                 claimTurn: trustedTurn,
                 durableRoute,
-                retainAttempt: retainOnlyProfile !== undefined && !storedAgy,
+                retainGenerationId,
                 routing: routingMode,
                 modelFamily,
               })
@@ -11535,6 +11615,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         sdkQueueWaitMs: 0,
         sdkActiveDurationMs: 0,
         sessionTurnLease,
+        sessionTurnLeaseId: sessionTurnLease && crossProcessTurnLease ? agentSessionId : undefined,
         sharedSessionRevisionsAtArrival,
         routingTurnIdentity,
         admissionAdapter: owner.reservation ? adapter : undefined,
