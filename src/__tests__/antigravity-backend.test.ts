@@ -1124,6 +1124,38 @@ describe("Antigravity interrupted tool-result continuations", () => {
     expect(runtime.canRetryContinuation(parseAgRequest(continuation))).toBe(false)
     expect((await send(continuation)).status).toBe(409)
   })
+  it("revokes a replayable batch once a later response from it delivers a client tool call", async () => {
+    const { send, runtime } = fixture()
+    const request = initial("NEXT_TOOL")
+    const first = await decode(await send(request))
+    const id = first.content.find(block => block.type === "tool_use")!.id!
+    const continuation = { ...request, stream: true, messages: [...request.messages,
+      { role: "assistant", content: first.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "once" }] },
+    ] }
+    // R1 consumed the batch and failed retryably before any tool call.
+    runtime.rememberConsumedTool(id)
+    runtime.rememberReplayableResult(id)
+    runtime.rememberInterruptedContinuation(parseAgRequest(continuation))
+    // R2, the exact retry, delivers a new client tool call and the stream is lost.
+    const response = await send(continuation)
+    expect(response.status).toBe(200)
+    const reader = response.body!.getReader()
+    let wire = ""
+    while (!wire.includes('"type":"tool_use"')) {
+      const next = await reader.read()
+      expect(next.done).toBe(false)
+      wire += new TextDecoder().decode(next.value)
+    }
+    await reader.cancel()
+    await Promise.all([...runtime.runs.values()].map(async run => { run.abort(new Error("fixture cleanup")); await run.settled }))
+    for (let attempt = 0; attempt < 100 && runtime.isReplayableResult(id); attempt++) await new Promise(resolve => setTimeout(resolve, 10))
+    expect(runtime.isReplayableResult(id)).toBe(false)
+    // The client may have run that tool call: a model switch cannot replay B.
+    const switched = await send({ ...continuation, stream: false, model: "fixture-model-high" })
+    expect(switched.status).toBe(409)
+    expect(switched.headers.get("x-should-retry")).toBe("false")
+  })
   it("does not make cancelled native-capability requests replayable", () => {
     for (const options of [{ allowNativeBrowser: true }, { allowNativeSubagents: true }]) {
       const { runtime } = fixture(options)

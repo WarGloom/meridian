@@ -3398,6 +3398,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // switched to a model agy does not serve. A complete batch is
               // finished client history: replay it on the Claude route.
               if (!completeAgyBatch) return agyConflict()
+              // An agy response may still run from these results; replaying them
+              // on Claude now would answer the same batch twice.
+              if (antigravity?.resultsInUse?.(resultIds)) return c.json({ type: "error", error: { type: "invalid_request_error",
+                message: "Antigravity is still answering these tool results; retry after that response ends" } }, 409, { "x-should-retry": "true" })
               replayStandaloneAgy = true
               agyRequired = false
             }

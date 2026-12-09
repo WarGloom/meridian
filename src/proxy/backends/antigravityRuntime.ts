@@ -103,6 +103,8 @@ export class AntigravityRun {
   private readonly grammars: AgGrammars
   private readonly attachmentAbort = new AbortController()
   private stopped = false
+  /** Aborted but not yet cleaned up: its process may still be shutting down. */
+  get closing(): boolean { return this.stopped }
   private terminal = false
   private idle = false
   private outputBytes = 0
@@ -705,10 +707,10 @@ export class AntigravityRuntime {
   // Bounded duplicate protection, not a durable or exactly-once execution ledger.
   private readonly consumedTools = new Set<string>()
   readonly recoveringTools = new Set<string>()
-  /** A response is still running from one of these consumed results. */
+  /** A response or its aborted process is still running from one of these consumed results. */
   continuesFromResults(ids: readonly string[]): boolean {
     const wanted = new Set(ids)
-    return [...this.runs.values()].some(run => run.busy
+    return ids.some(id => this.recoveringTools.has(id)) || [...this.runs.values()].some(run => (run.busy || run.closing)
       && run.history.some(message => blocks(message).some(block => block.type === "tool_result" && wanted.has(block.tool_use_id))))
   }
   // Results whose consuming response ended (completed, cancelled or failed
@@ -724,6 +726,12 @@ export class AntigravityRuntime {
     this.state?.put("replayable-results", key, "", "true", Date.now() + 30 * 60_000, 4096, 1024 * 1024)
     this.replayableResults.add(key)
     if (this.replayableResults.size > 4096) this.replayableResults.delete(this.replayableResults.values().next().value!)
+  }
+  /** A later response from these results delivered a client tool call the client may have run. */
+  forgetReplayableResult(id: string): void {
+    const key = createHash("sha256").update(id).digest("hex")
+    this.replayableResults.delete(key)
+    this.state?.delete("replayable-results", key, "")
   }
   hasConsumedTool(id: string): boolean { const key = createHash("sha256").update(id).digest("hex"); return this.consumedTools.has(key) || !!this.state?.get("consumed-tools", key, "") }
   rememberConsumedTool(id: string): void {

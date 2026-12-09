@@ -152,7 +152,11 @@ Nothing is delivered to an old pending call and no client tool runs again;
 output that the earlier response produced but the client never recorded is
 lost, as for any other replayed history. A deterministic failure or an emitted
 client tool keeps the non-retryable 409, whose message now says to revert to
-before those results, until the guard expires.
+before those results, until the guard expires. A later response from the same
+results that delivers a client tool call revokes the replayable record, so an
+earlier retryable failure cannot reopen the replay. A response's process that
+was aborted but has not exited yet still counts as running, so a replay waits
+for it with the retryable 409.
 
 Conflicts that a retry cannot fix carry `x-should-retry: false`; conflicts that
 clear when the running response ends carry `x-should-retry: true`.
