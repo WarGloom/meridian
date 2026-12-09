@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antigravity"
-import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
+import { AntigravityRuntime, type AntigravityRun } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { parseAgRequest, renderAgPrompt, historyKey, contractKey } from "../proxy/backends/antigravityProtocol"
 
@@ -1155,6 +1155,29 @@ describe("Antigravity interrupted tool-result continuations", () => {
     const switched = await send({ ...continuation, stream: false, model: "fixture-model-high" })
     expect(switched.status).toBe(409)
     expect(switched.headers.get("x-should-retry")).toBe("false")
+  })
+  it("answers a retryable 409 while a stopped process from the same results still shuts down", async () => {
+    const { send, runtime } = fixture()
+    const request = initial()
+    const first = await decode(await send(request))
+    const id = first.content.find(block => block.type === "tool_use")!.id!
+    const continuation = { ...request, messages: [...request.messages,
+      { role: "assistant", content: first.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "once" }] },
+    ] }
+    expect((await send(continuation)).status).toBe(200)
+    expect(runtime.isReplayableResult(id)).toBe(true)
+    // The process that consumed the results was aborted and has not exited
+    // yet; only the fields the busy check reads are modelled.
+    const closing = { busy: false, closing: true, history: parseAgRequest(continuation).messages } as unknown as AntigravityRun
+    runtime.runs.set("closing-fixture", closing)
+    try {
+      const switched = await send({ ...continuation, model: "fixture-model-high" })
+      expect(switched.status).toBe(409)
+      expect(switched.headers.get("x-should-retry")).toBe("true")
+    } finally { runtime.runs.delete("closing-fixture") }
+    // Once it is gone, the completed batch replays.
+    expect((await send({ ...continuation, model: "fixture-model-high" })).status).toBe(200)
   })
   it("does not make cancelled native-capability requests replayable", () => {
     for (const options of [{ allowNativeBrowser: true }, { allowNativeSubagents: true }]) {

@@ -907,6 +907,36 @@ describe("priority routing", () => {
     }
   })
 
+  it("answers a retryable 409 instead of replaying on Claude while agy still answers the batch", async () => {
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)), allowToolBridge: true,
+        statePath: join(mkdtempSync(join(tmpdir(), "meridian-agy-in-use-")), "agy.sqlite") } })
+    const session = "ses_agy_results_in_use"
+    const headers = trustedOpenCodeTurnHeaders(session, "agy-in-use-turn")
+    const tools = [{ name: "lookup", input_schema: { type: "object" } }]
+    // An agy response is still running from any delivered results.
+    const inUse = spyOn(AntigravityRuntime.prototype, "continuesFromResults").mockImplementation(ids => ids.length > 0)
+    try {
+      const first = await postMessages(server.app, { headers, model: "claude-sonnet-5-5", effort: "low", thinking: { type: "adaptive" },
+        tools, stream: false, content: "get receipt" })
+      const reply = z.object({ content: z.array(z.object({ type: z.literal("tool_use"), id: z.string(), name: z.string(),
+        input: z.record(z.string(), z.unknown()) })).min(1) }).parse(await first.json())
+      capturedSdkCalls = []
+      const switched = await postMessages(server.app, { headers, model: "claude-fable-5-2", tools, stream: false, content: [
+        { role: "user", content: "get receipt" }, { role: "assistant", content: reply.content },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: reply.content[0]!.id, content: "receipt" }] },
+      ] })
+      expect(switched.status).toBe(409)
+      expect(switched.headers.get("x-should-retry")).toBe("true")
+      expect(capturedSdkCalls).toEqual([])
+      expect(durableRoute(session)).toMatchObject({ profileId: "agy-account" })
+    } finally {
+      inUse.mockRestore()
+      await server.closeBackend?.()
+    }
+  })
+
   it.each(["cancelled", "unknown commit"])("settles cached agy staging after %s", async outcome => {
     process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
     const directory = mkdtempSync(join(tmpdir(), "meridian-agy-stage-cancel-"))
