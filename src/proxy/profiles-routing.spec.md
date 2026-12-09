@@ -106,23 +106,40 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   claim before returning the validation error. The client can then correct
   and retry the same attested turn. Other validation or runtime errors do
   not by themselves authorize relinquishing the claim.
-- **A durable attempt blocker fences accounts, not the conversation.** The
-  blocker exists so that an exposed turn never runs again on another account.
-  It used to stop every request without a strictly newer attested human turn.
+- **A durable attempt blocker fences the blocked request, not the
+  conversation.** The blocker exists so that a request that produced output
+  or ran a tool never runs again, on another account or on the same one. It
+  used to stop every request without a strictly newer attested human turn.
   OpenCode internal work (background-task wakes, restart notices, a human
   message followed by synthetic ones) never carries such a turn, so one
   dropped stream left the conversation answering retryable 503s until a person
-  typed. Now a request that cannot supersede a settled blocker is retain-only:
-  its one candidate is the route's current Claude account, with no failover or
-  failback. Its claim keeps the blocker, and its terminal publication settles
-  the claim without clearing it, so no later request without a newer human
-  turn can move the conversation to another account. A strictly newer trusted human turn still supersedes and clears
-  it. A route with no assignment has no account to retain: it answers 409 with
-  x-should-retry: false and a message to send a new message. A claim held by a
-  live or crashed owner still answers a retryable 503. agy-owned routes never
-  take retain-only claims; a strictly newer trusted human turn supersedes their
-  blocker as on Claude routes, where formerly any agy blocker rejected every
-  later request.
+  typed. When this process blocks an attempt, it keeps the blocker's
+  generation, the account the attempt exposed on and the blocked request's
+  message hashes. A later request that cannot supersede the blocker runs
+  retain-only when all of these hold: that evidence matches the current
+  blocker, the exposed account is the route's account, and the request's
+  messages extend past the blocked request's messages. Its one candidate is
+  the route's account, with no failover or failback. Its claim keeps the
+  blocker and its generation, and its terminal publication settles the claim
+  without clearing it. Every other such request (a resend of the blocked
+  request, signed or not; work after a blocked turn that exposed on another
+  account; any blocker this process has no evidence for, as after a restart)
+  answers 409 with x-should-retry: false and a message to send a new message.
+  The evidence is process-local because the bookkeeping schema has no field
+  for it. A strictly newer trusted human turn still supersedes and clears the
+  blocker. A route with no assignment has no account to retain and answers the
+  same 409. agy-owned routes never take retain-only claims; a strictly newer
+  trusted human turn supersedes their blocker as on Claude routes, where
+  formerly any agy blocker rejected every later request.
+- **An owner token left by a dead process becomes a blocker.** A request
+  holds its session's in-process and cross-process turn leases before it
+  routes, so no other turn of that session runs anywhere meanwhile. If such a
+  request finds an owner token on its route and no dispatch for the route runs
+  in this process, it settles the token as a blocker, as the dead owner would
+  have. Formerly that token answered a retryable 503 to every request without
+  a newer human turn, across restarts. A request that does not hold the leases
+  (an adapter-declared auxiliary request) never reclaims, and a token that a
+  live dispatch holds still answers the retryable 503.
 - **`active+priority`** puts the manually active profile first and the priority
   order behind it, and the active profile **outranks** an existing session
   assignment: here the head moves only because a human or supervisor moved it,

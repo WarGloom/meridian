@@ -33,8 +33,7 @@ export function finalizeSharedSessionAndPriorityAssignment(directory: string,
     if (options.attemptOwnerToken !== undefined) {
       // A retained-account claim never supersedes its blocker; only a newer human turn clears it.
       if (lookup.attempt?.blocked && lookup.attempt.pendingTurnIssuedAt === null)
-        tx.run("UPDATE priority_attempts SET owner_token=NULL,generation_id=?,updated_at=? WHERE route_key=?",
-          randomUUID(), Date.now(), options.routeKey)
+        tx.run("UPDATE priority_attempts SET owner_token=NULL,updated_at=? WHERE route_key=?", Date.now(), options.routeKey)
       else tx.run("DELETE FROM priority_attempts WHERE route_key=?", options.routeKey)
       advanceStoreSlot(tx, `priority-attempt:${options.routeKey}`)
     }
