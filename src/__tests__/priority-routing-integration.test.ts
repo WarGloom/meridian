@@ -2280,6 +2280,26 @@ describe("priority routing", () => {
     expect(newer.status).toBe(200)
   })
 
+  it.each([false, true])("fails unsigned work over when the retained account refuses it before any output (stream=%s)", async stream => {
+    const sessionId = `unsigned-quota-failover-${stream}`
+    const app = createTestApp()
+    await assignToFallback(app, sessionId, "human-1")
+    failingDirs.add("prof-personal")
+    capturedSdkCalls = []
+    // An OMO background-task wake: synthetic, so it carries no attestation.
+    const wake = await postMessages(app, { stream, headers: unauthenticatedOpenCodeHeaders(sessionId),
+      content: [...CONTINUED_AFTER_PERSONAL, { role: "user", content: "background task finished" }] })
+    const body = await wake.text()
+    expect(wake.status, body).toBe(200)
+    expect(body).toContain("ok from /tmp/meridian-test-prof-work")
+    // The spent account is asked first (its rate-limit retries included), then the healthy one serves.
+    const dirs = capturedSdkCalls.map(call => call.dir)
+    expect(dirs.at(-1)).toBe("/tmp/meridian-test-prof-work")
+    expect(dirs.slice(0, -1).length).toBeGreaterThan(0)
+    expect(dirs.slice(0, -1).every(dir => dir === "/tmp/meridian-test-prof-personal")).toBe(true)
+    expect(durableRoute(sessionId)).toMatchObject({ profileId: "work" })
+  })
+
   it("withholds promoted tool terminals until atomic route and mapping publication", async () => {
     process.env.MERIDIAN_PRIORITY_FAILBACK = "next-user-turn"
     process.env.PASSTHROUGH = "1"

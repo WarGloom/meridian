@@ -140,6 +140,17 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   a newer human turn, across restarts. A request that does not hold the leases
   (an adapter-declared auxiliary request) never reclaims, and a token that a
   live dispatch holds still answers the retryable 503.
+- **Work without promotion authority leaves a refusing account.** Unsigned,
+  replayed or tool-continuation work never fails back and starts on the
+  route's account. When no blocker exists and that account refuses before any
+  output, or is already benched, the request fails over through the pool and
+  publishes the new account like a signed turn. The cross-account invariant is
+  about exposed attempts, and a refusal before output exposes nothing.
+  Meridian's own refusal or bench is the authority for the move, so the
+  client's unsigned word cannot choose the account. Formerly such work had
+  only the route's account, so an exhausted account failed every
+  background-task wake until a person typed, while another account had quota.
+  A weekly-reserve hold or Extra Usage still keeps such work on its account.
 - **`active+priority`** puts the manually active profile first and the priority
   order behind it, and the active profile **outranks** an existing session
   assignment: here the head moves only because a human or supervisor moved it,
