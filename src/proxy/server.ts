@@ -956,6 +956,12 @@ type PriorityDispatchOptions = {
   readonly retainGenerationId?: string
 }
 
+/** The retained account first while it is healthy, then the remaining pool in its order. */
+function retainedFirst(retained: string, healthy: boolean, pool: readonly string[]): string[] {
+  const rest = pool.filter(id => id !== retained)
+  return healthy ? [retained, ...rest] : rest.length ? rest : [retained]
+}
+
 function classifyBookkeepingFailure(error: unknown, message: string, model?: string) {
   return error instanceof SessionLifecycleLockError || error instanceof BookkeepingCommitUncertainError
     ? { status: 503, type: "overloaded_error", message: "Session bookkeeping is unavailable; retry shortly." }
@@ -4269,7 +4275,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               const retainOnlyProfile = durableRoute && !promotionTurn
                 ? assignedProfile
                 : undefined
-              if (retainOnlyProfile !== undefined && !configuredOrder.includes(retainOnlyProfile)) {
+              // Work without promotion authority stays on its route's account
+              // until that account refuses it before any output; then, if no
+              // blocker fences the route, it fails over like a signed turn.
+              // Meridian's own refusal is the authority, not the client's word.
+              const unsignedFailover = retainOnlyProfile !== undefined && !routeResult?.attempt
+              // Only a known refusal (a bench) moves it up front; a weekly-reserve
+              // hold or Extra Usage still leaves retain-only work where it is.
+              const retainedServes = retainOnlyProfile !== undefined && order.includes(retainOnlyProfile) && !benched(retainOnlyProfile)
+              if (retainOnlyProfile !== undefined && !unsignedFailover && !configuredOrder.includes(retainOnlyProfile)) {
                 return c.json({
                   type: "error",
                   error: { type: "overloaded_error", message: "Durable priority routing state is unavailable" },
@@ -4301,13 +4315,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               let candidates: string[]
               if (routingMode === ACTIVE_PRIORITY) {
                 const activeId = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile).id
-                candidates = retainOnlyProfile
-                  ? [retainOnlyProfile]
-                  : [
-                      ...chooseActivePriorityCandidates(activeId, order, unavailable, assignedProfile)
-                        .filter(id => !reserveHolds.has(id) && !extraUsage.lastResort.has(id)),
-                      ...order.filter(id => extraUsage.lastResort.has(id) && !benched(id)),
-                    ]
+                const pool = () => [
+                  ...chooseActivePriorityCandidates(activeId, order, unavailable, assignedProfile)
+                    .filter(id => !reserveHolds.has(id) && !extraUsage.lastResort.has(id)),
+                  ...order.filter(id => extraUsage.lastResort.has(id) && !benched(id)),
+                ]
+                candidates = unsignedFailover
+                  ? retainedFirst(retainOnlyProfile!, retainedServes, pool())
+                  : retainOnlyProfile ? [retainOnlyProfile] : pool()
                 if (candidates.length === 0) candidates = [order[0]!]
               } else {
                 const pick = choosePriorityProfile(order, benched)
@@ -4317,12 +4332,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     : assignmentIsHealthy
                       ? assignedProfile
                       : pick?.id ?? preferred)
-                // Unsigned, hidden, replayed, or malformed work may resume only
-                // the retained route. It cannot create a cross-profile transcript
-                // that the durable route has no authenticated authority to adopt.
-                candidates = retainOnlyProfile
-                  ? [retainOnlyProfile]
-                  : [first, ...order.filter(id => id !== first && !benched(id))]
+                // Unsigned, hidden, replayed, or malformed work never fails back:
+                // it resumes the retained route and leaves it only after that
+                // account refused it unexposed (unsignedFailover above).
+                candidates = unsignedFailover
+                  ? retainedFirst(retainOnlyProfile!, retainedServes, order.filter(id => !benched(id)))
+                  : retainOnlyProfile
+                    ? [retainOnlyProfile]
+                    : [first, ...order.filter(id => id !== first && !benched(id))]
               }
               if (agyRequired) candidates = [AGY_ACCOUNT_ID]
               const now = Date.now()
