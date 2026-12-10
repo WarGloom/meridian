@@ -15,4 +15,23 @@ describe("classifyAgFailure retry hint", () => {
     expect(classifyAgFailure(quota("")).retryAfter).toBe(60)
     expect(classifyAgFailure("429 Too Many Requests: retry after 30 seconds").retryAfter).toBe(30)
   })
+
+  it("classifies upstream context-window overflow as non-retryable 400 with canonical prompt-is-too-long prefix", () => {
+    for (const message of [
+      "The input token count (520000) exceeds the maximum number of tokens allowed (512000)",
+      "INVALID_ARGUMENT: context_length_exceeded",
+      "Prompt is too long",
+    ]) {
+      const error = classifyAgFailure(message)
+      expect(error.status).toBe(400)
+      expect(error.type).toBe("invalid_request_error")
+      expect(error.shouldRetry).toBe(false)
+      expect(error.message).toMatch(/^prompt is too long/i)
+    }
+
+    const rateLimited = classifyAgFailure("429 rate limit: token limit exceeded, retry after 15 seconds")
+    expect(rateLimited.status).toBe(429)
+    expect(rateLimited.type).toBe("rate_limit_error")
+    expect(rateLimited.retryAfter).toBe(15)
+  })
 })

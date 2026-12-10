@@ -26,8 +26,9 @@ export class AgPoolFailure extends AntigravityError {
   }
 }
 
+const AG_CONTEXT_OVERFLOW = /prompt is too long|context[_ ]length[_ ]exceeded|exceeds? (?:the )?(?:model'?s )?(?:context window|maximum context length)|input token count.*exceeds the maximum|token limit exceeded/i
+
 export function classifyAgFailure(message: string, providerResult = false): AntigravityError {
-  if (/INVALID_ARGUMENT/.test(message)) return new AntigravityError(message)
   if (/rate.?limit|quota|resource.exhausted|too many requests|\b429\b/i.test(message)) {
     const seconds = /retry(?:[- ]after| in)[:= ]+(\d+)\s*(?:s|seconds)?/i.exec(message)?.[1]
     const reset = /\bresets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\b/i.exec(message)
@@ -37,6 +38,10 @@ export function classifyAgFailure(message: string, providerResult = false): Anti
     return providerResult ? new AgPoolFailure("provider_quota", message, wait)
       : new AntigravityError(message, 429, "rate_limit_error", wait)
   }
+  if (AG_CONTEXT_OVERFLOW.test(message)) {
+    return new AntigravityError(/^prompt is too long/i.test(message) ? message : "prompt is too long: " + message, 400, "invalid_request_error", undefined, false)
+  }
+  if (/INVALID_ARGUMENT/.test(message)) return new AntigravityError(message)
   if (/unauthenticated|authentication required|sign.?in required|login required|token expired/i.test(message)) return new AntigravityError(message, 401, "authentication_error")
   if (/overloaded|service unavailable|\b503\b|\b529\b/i.test(message)) return new AntigravityError(message, 503, "overloaded_error")
   return new AntigravityError(message, 502, "api_error")

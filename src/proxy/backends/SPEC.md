@@ -295,9 +295,13 @@ highest index of any parent activity frame. A requesting call's late report
 that arrives after the final call's text therefore does not release the round,
 even though it is the last frame before the result.
 
-A priming report that leaves no room for the next history or request part
-stops the load with the 400 `prompt is too long` error before Meridian writes
-that part.
+Any context-budget refusal (`checkContext` during history priming, warm resume
+fallback failure, or live tool-result acceptance) and any upstream CLI
+context-window refusal (`classifyAgFailure`) returns a non-retryable HTTP 400
+`invalid_request_error` (`x-should-retry: false`) starting with `prompt is too long:`
+without single-step shorten-message prose, so clients such as OpenCode classify
+it as context overflow and run reactive compaction rather than failing the turn
+or retrying a 502.
 
 Reused processes take only new messages or results. A user message sent to a reused or restored
 conversation describes the JSON as the new input and directs the backend to

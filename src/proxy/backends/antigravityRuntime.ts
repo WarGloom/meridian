@@ -226,7 +226,7 @@ export class AntigravityRun {
     return Math.max(local, observed) + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
   }
   private checkContext(prompt: string, output?: number): void {
-    if (!this.contextFits(estimateAgTextTokens(prompt), output)) throw new AgStepBudgetError(Buffer.byteLength(prompt), "Antigravity cannot fit this input in the remaining budget; compact the conversation")
+    if (!this.contextFits(estimateAgTextTokens(prompt), output)) throw new AgStepBudgetError(Buffer.byteLength(prompt), "prompt is too long: Antigravity cannot fit this input in the remaining budget; compact the conversation", false)
   }
   fitsContinuation(request: AgRequest): boolean {
     const delta = { ...this.framed(request), messages: request.messages.slice(this.history.length) }
