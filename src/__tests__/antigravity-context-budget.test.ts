@@ -315,7 +315,11 @@ describe("Antigravity context budgeting", () => {
     const rejected = text("HISTORY_HEAD" + "z".repeat(320_000) + "HISTORY_TAIL")
     const result = await send([...history, rejected])
     expect(result.status).toBe(400)
-    expect(await result.json()).toMatchObject({ error: { type: "invalid_request_error", message: expect.stringMatching(/Shorten.*file.*reference/) } })
+    const rejectedBody = await result.json() as { error: { type: string; message: string } }
+    expect(rejectedBody.error.type).toBe("invalid_request_error")
+    expect(rejectedBody.error.message).toMatch(/Shorten.*file.*reference/)
+    expect(rejectedBody.error.message.toLowerCase()).not.toContain("prompt is too long")
+    expect(result.headers.get("x-should-retry")).toBe("false")
     expect(await steps()).toHaveLength(1)
     expect((await send([...history, rejected, text("SKIP_TOOLS normal")])).status).toBe(200)
     const frames = await steps()
@@ -413,7 +417,11 @@ describe("Antigravity context budgeting", () => {
     messages.push({ role: "assistant", content: second.content }, { role: "user", content: batch.map(block => ({ type: "tool_result", tool_use_id: block.id, content: "small" })) })
     const refused = await send(messages)
     expect(refused.status).toBe(400)
-    expect(await refused.text()).toContain("Antigravity cannot fit this input in the remaining budget")
+    expect(refused.headers.get("x-should-retry")).toBe("false")
+    const refusedBody = await refused.json() as { error: { type: string; message: string } }
+    expect(refusedBody.error.type).toBe("invalid_request_error")
+    expect(refusedBody.error.message).toMatch(/^prompt is too long: Antigravity cannot fit this input in the remaining budget; compact the conversation$/)
+    expect(refusedBody.error.message).not.toContain("Shorten the message")
     const delivered = (await steps()).filter(line => "result" in line)
     expect(delivered).toHaveLength(1) // Only the first result; neither member of the refused batch.
   })
@@ -424,7 +432,11 @@ describe("Antigravity context budgeting", () => {
     runtime.childEnv.AGY_FIXTURE_PRIMING_CACHE = "500000"
     const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), assistant("Done"), text("SKIP_TOOLS CURRENT_TAIL")])
     expect(result.status).toBe(400)
-    expect(await result.text()).toContain("Antigravity cannot fit this input in the remaining budget")
+    expect(result.headers.get("x-should-retry")).toBe("false")
+    const body = await result.json() as { error: { type: string; message: string } }
+    expect(body.error.type).toBe("invalid_request_error")
+    expect(body.error.message).toMatch(/^prompt is too long: Antigravity cannot fit this input in the remaining budget; compact the conversation$/)
+    expect(body.error.message).not.toContain("Shorten the message")
     expect(await steps()).toHaveLength(1)
   })
 

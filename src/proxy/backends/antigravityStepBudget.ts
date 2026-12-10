@@ -7,8 +7,14 @@ export type AgStepObserver = (change: AgStepChange) => void
 
 export class AgStepBudgetError extends AntigravityError {
   readonly bytes: number
-  constructor(bytes: number, reason: string) {
-    super(reason + '. Shorten the message or put the content into a file and reference the file. For tool output, request a smaller result.', 400, 'invalid_request_error', undefined, false)
+  constructor(bytes: number, reason: string, stepGuidance = true) {
+    super(
+      reason + (stepGuidance ? '. Shorten the message or put the content into a file and reference the file. For tool output, request a smaller result.' : ''),
+      400,
+      'invalid_request_error',
+      undefined,
+      false,
+    )
     this.bytes = bytes
   }
 }
