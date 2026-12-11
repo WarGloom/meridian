@@ -7,7 +7,7 @@ const LIMIT = 20_000, TOKENS = 6_000
 const tools = [{ name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } } } }]
 const request = (body: Record<string, unknown>) => parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, ...body })
 const plan = (body: Record<string, unknown>, maxSteps = 12) => planAgSplit(request(body), [], "", LIMIT, maxSteps, TOKENS)
-const conversation = (step: string): AgMessage[] => JSON.parse(step.split("Client conversation:\n").at(-1)!)
+const conversation = (step: string): AgMessage[] => JSON.parse(step.split("Client conversation:\n").at(-1)!.split("\n\n[End of historical data.")[0]!)
 
 function expectWithinLimits(steps: string[]) {
   for (const step of steps) {
@@ -21,7 +21,7 @@ function parts(steps: string[], prefix: string, label: RegExp): { label: string;
     expect(step).toEndWith(AG_PART_END)
     const rest = step.slice(prefix.length, -AG_PART_END.length), newline = rest.indexOf("\n")
     expect(rest.slice(0, newline + 1)).toMatch(label)
-    return { label: rest.slice(0, newline), body: rest.slice(newline + 1) }
+    return { label: rest.slice(0, newline), body: rest.slice(newline + 1).replace(/\n\nReply only with MERIDIAN_REPLAY_[a-f0-9]{32}\.$/, "") }
   })
 }
 
@@ -243,6 +243,23 @@ describe("planAgSplit", () => {
     expect(JSON.stringify(history)).toContain("ANSWERED_QUESTION")
     expect(JSON.stringify(history)).not.toContain("STEERING_AFTER")
     expect(conversation(steps.at(-1)!)).toEqual([{ role: "user", content: [{ type: "text", text: "[system]\nSTEERING_AFTER be brief" }] }])
+  })
+
+  it("packs long completed tool history before a trailing system update", () => {
+    const pairs = Array.from({ length: 30 }, (_, index) => [
+      { role: "assistant", content: [{ type: "tool_use", id: `call_${index}`, name: "lookup", input: { key: String(index) } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: `call_${index}`, content: "x".repeat(800) }] },
+    ]).flat()
+    const parsed = request({ messages: [
+      { role: "user", content: "Complete the task" }, ...pairs,
+      { role: "assistant", content: "The task is finished" },
+      { role: "system", content: "Be concise" },
+    ] })
+    const steps = planAgSplit(parsed, [], "", 10_000, 12, TOKENS)
+    const history = steps.filter(step => step.startsWith(AG_HISTORY_PREFIX)).map(conversation).flat()
+    expect(history.filter(message => blocks(message).some(block => block.type === "tool_result"))).toHaveLength(30)
+    expect(conversation(steps.at(-1)!)).toEqual([{ role: "user", content: [{ type: "text", text: "[system]\nBe concise" }] }])
+    for (const step of steps) expect(Buffer.byteLength(step)).toBeLessThanOrEqual(10_000)
   })
 
   it("names system steering, not only tool work, when unsplittable steering keeps the final step too large", () => {

@@ -561,7 +561,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
       for (const loading of frames.slice(0, -1)) {
         expect(loading.prompt).toStartWith("History loading step.")
         expect(Buffer.byteLength(loading.prompt)).toBeLessThanOrEqual(180000)
-        balancedPairs(JSON.parse(loading.prompt.split("Client conversation:\n").at(-1)!))
+        balancedPairs(JSON.parse(loading.prompt.split("Client conversation:\n").at(-1)!.split("\n\n[End of historical data.")[0]!))
       }
       const history = frames.slice(0, -1).map(frame => frame.prompt).join("\n")
       expect(history).toContain(`HEAD_${calls[0]!.id}`)
