@@ -1025,21 +1025,48 @@ describe("Antigravity client plugin context changes", () => {
     expect((await decode(await send(updated))).content[0]?.text).toBe("ONCE")
     expect((await send(updated)).headers.get("x-meridian-response-replayed")).toBe("true")
   })
-  it("rejects retargeted execution controls but replays complete edited history with refreshed plugin context", async () => {
+  it("rejects retargeted execution controls, updates max_tokens in place, and replays edited history with refreshed plugin context", async () => {
     const { send, runtime } = fixture()
     const request = initial()
     const first = await decode(await send(request))
     const updated = { ...request, system: "New context", messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]!.id, content: "receipt" }] }] }
     expect((await send({ ...updated, model: "fixture-model-high" })).status).toBe(409)
-    expect((await send({ ...updated, max_tokens: 200 })).status).toBe(409)
     expect((await send({ ...updated, meridian_session_key: "other-session" })).status).toBe(409)
     expect(runtime.runs.size).toBe(1)
     const old = [...runtime.runs.values()][0]!
-    const edited = { ...updated, messages: [{ role: "user", content: "Edited history" }, ...updated.messages.slice(1)] }
-    expect((await send(edited)).status).toBe(200)
+
+    const warm = fixture({ reuseConversations: true })
+    const warmFirst = await decode(await warm.send({ ...initial(), messages: [{ role: "user", content: "Get receipt" }] }))
+    const warmRun = [...warm.runtime.runs.values()][0]!
+    const warmPid = warmRun.child?.pid
+    const warmContinuation = { ...request, max_tokens: 200, messages: [...request.messages, { role: "assistant", content: warmFirst.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: warmFirst.content[0]!.id, content: "WARM_RECEIPT" }] }] }
+    const warmReply = await warm.send(warmContinuation)
+    expect(warmReply.status).toBe(200)
+    const warmAnswer = await decode(warmReply)
+    expect(warmAnswer.content[0]?.text).toBe("WARM_RECEIPT")
+    expect(warm.runtime.requests[0]?.continuation).toBe("tool-result")
+    expect(warmRun.child?.pid).toBe(warmPid)
+
+    const warmNext = await warm.send({ ...warmContinuation, max_tokens: 300, messages: [...warmContinuation.messages, { role: "assistant", content: warmAnswer.content }, { role: "user", content: [{ type: "text", text: "SKIP_TOOLS follow up" }] }] })
+    expect(warmNext.status).toBe(200)
+    expect(warm.runtime.requests[0]?.continuation).toBe("live")
+    expect(warm.runtime.reused).toBe(1)
+    expect(warmRun.child?.pid).toBe(warmPid)
+
+    const replayed = await send({ ...updated, max_tokens: 200 })
+    expect(replayed.status).toBe(200)
     await old.settled
     expect(runtime.runs.has(old.id)).toBe(false)
-    expect(runtime.requests[0]?.continuation).toBe("history-replay")
+    expect(runtime.requests[0]?.continuation).toBe("client-context-replay")
+
+    const fresh = fixture()
+    const freshFirst = await decode(await fresh.send(request))
+    const freshOld = [...fresh.runtime.runs.values()][0]!
+    const edited = { ...request, system: "New context", max_tokens: 200, messages: [{ role: "user", content: "Edited history" }, { role: "assistant", content: freshFirst.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: freshFirst.content[0]!.id, content: "receipt" }] }] }
+    expect((await fresh.send(edited)).status).toBe(200)
+    await freshOld.settled
+    expect(fresh.runtime.runs.has(freshOld.id)).toBe(false)
+    expect(fresh.runtime.requests[0]?.continuation).toBe("history-replay")
   })
 })
 

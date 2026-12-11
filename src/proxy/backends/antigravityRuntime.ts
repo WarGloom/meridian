@@ -15,7 +15,7 @@ import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
-import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, blocks, latestTypedRequest, renderAgPrompt, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
+import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, blocks, latestTypedRequest, renderAgPrompt, contractKey, exactHistoryKey, historyKey, sameAgLiveProcessContract, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
 import { agHistoryLimits, planAgHistory, planAgSplit } from "./antigravityHistory"
 import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { AgStepBudgetError, assertAgStep, fitAgStep, fitsAgStep, type AgStepChange, type AgStepObserver } from "./antigravityStepBudget"
@@ -88,7 +88,7 @@ export class AntigravityRun {
   readonly id = randomUUID()
   readonly queue = new AgEventQueue()
   readonly rpcSessions = new Set<string>()
-  readonly contract: string
+  contract: string
   history: AgMessage[]
   busy = false
   delivered: AgCall[] = []
@@ -511,7 +511,7 @@ export class AntigravityRun {
   get reclaimable(): boolean { return !this.busy && (this.delivered.length > 0 || this.idle) && !this.stopped }
   matches(request: AgRequest): boolean {
     return this.reusable && this.toolCalls < 128 && this.idle && !this.stopped && !this.busy && request.messages.length > this.history.length &&
-      this.contract === contractKey(request) && historyKey(this.history) === historyKey(request.messages.slice(0, this.history.length)) &&
+      sameAgLiveProcessContract(this.request, request) && historyKey(this.history) === historyKey(request.messages.slice(0, this.history.length)) &&
       request.messages.slice(this.history.length).every(message => message.role === "user")
   }
   rememberCompleted(): void { this.completedSnapshot = true }
@@ -531,6 +531,7 @@ export class AntigravityRun {
       const delta = await this.attachments!.messages(request.messages.slice(this.history.length))
       if (this.stopped || signal?.aborted || this.runtime.draining) throw new AntigravityError("Native conversation is no longer available", 409)
       Object.assign(this.request, request)
+      this.contract = contractKey(request)
       this.history = request.messages
       this.terminal = false; this.idle = false; this.outputBytes = 0
       this.steps = []; this.stepIndex = 0

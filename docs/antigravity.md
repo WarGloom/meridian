@@ -136,9 +136,13 @@ delivered prefix and batch; leading and trailing whitespace in earlier assistant
 text does not count as a change. A complete changed history or batch can instead retire
 and join its single idle owner before replay (`history-replay`), with native grants
 disabled. Some completed IDs may have no live owner; two different live owners
-remain a conflict. Model, session identity and execution controls must still match. A client plugin may update
+remain a conflict. Advisory `max_tokens` updates continue in place on live pending
+tool turns and warm reusable turns without restarting `agy`, and are permitted
+during instruction, tool-definition, or completed-history replays. Model,
+session identity and non-`max_tokens` execution controls must still match for
+live pending owners. A client plugin may update
 system instructions or tool definitions: Meridian claims the completed results,
-stops and joins the old CLI, then replays the completed history through a fresh
+stop and join the old CLI, then replays the completed history through a fresh
 official CLI with the new context. Telemetry labels this `client-context-replay`.
 The old pending action is never resumed under the changed tool policy. Active
 responses, mixed live owners, incompatible execution controls and native-capability
@@ -842,10 +846,14 @@ for longer sessions and reliable recovery.
 
 Only input/output items carry forward through a response ID: resend the desired
 `instructions`, tools and controls on each call. Ordinary forks are independent;
-changing instructions or model causes full-history replay. Pending tool results
-may refresh instructions and tool definitions through completed-history replay;
-a changed complete history/batch may retire a single idle owner with native grants
-disabled; model, session and execution controls must still match. JSON and
+changing instructions or model causes full-history replay. Advisory `max_tokens`
+updates continue in place on live pending tool turns and warm reusable turns
+without restarting `agy`, and are permitted during instruction/tool-definition
+(`client-context-replay`) or completed-history (`history-replay`) refreshes.
+Pending tool results may refresh instructions and tool definitions through
+completed-history replay; a changed complete history/batch may retire a single
+idle owner with native grants disabled; model, session and non-`max_tokens`
+execution controls must still match for live pending owners. JSON and
 streaming responses are stored only on successful completion; failed/cancelled
 foreground streams are not published. Deleting an ancestor does not delete
 already-created descendants. `background: true` requires storage and returns a

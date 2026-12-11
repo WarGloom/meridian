@@ -119,9 +119,13 @@ replay below; active or uncertain client actions retain their existing guards.
 
 With native capabilities disabled, a complete validated tool history that changes
 one idle pending owner's delivered prefix or batch retires and joins that owner
-before cold replay. Model, session and execution controls must still match.
-Mixed owners and active HTTP responses remain conflicts. Replay sends the supplied
-results as history; it never invokes the old pending client calls.
+before cold replay. Model, session and non-`max_tokens` execution controls must
+still match. Advisory `max_tokens` updates continue in place on both live
+pending tool turns and reusable completed turns without restarting `agy`, and are
+permitted alongside instruction, tool-catalog, or completed-history replays.
+Mixed owners, mismatched model/session/execution controls and active HTTP
+responses remain conflicts. Replay sends the supplied results as history; it
+never invokes the old pending client calls.
 
 Exact completed-result continuations interrupted by cancellation or retryable
 failure (401, 408, 429, 499 or 5xx) can retry only after the failed process joins
