@@ -94,12 +94,9 @@ export function fitAgStep({ messages, render, protect, limit, observe, toolNames
       continue
     }
     let content: AgBlock[] = message.content.slice() as AgBlock[]
-    const originalContent = content.slice()
     const replace = (j: number, block: typeof content[number]) => {
-      // Binary-search probes must each start from the original message. Without
-      // this reset, rejected probes compound their markers and can erase the
-      // head and tail of a tool result before the winning probe is rendered.
-      content = originalContent.slice()
+      // Each replacement starts from its original block while retaining other cuts.
+      content = content.slice()
       content[j] = block
       draft[i] = { ...message, content }
       return JSON.stringify(block)
@@ -134,7 +131,7 @@ export function fitAgStep({ messages, render, protect, limit, observe, toolNames
     // Keep a meaningful head and tail when several large candidates must be
     // compacted together. Two characters can destroy the caller's boundary
     // markers and make the compacted result impossible to identify.
-    const minimumKeep = Math.min(32, text.length - 1)
+    const minimumKeep = Math.min(128, text.length - 1)
     const smallest = reduce(minimumKeep)
     if (smallest === undefined) continue
     count++

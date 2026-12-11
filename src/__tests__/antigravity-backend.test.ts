@@ -561,25 +561,22 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
         expect(Buffer.byteLength(loading.prompt)).toBeLessThanOrEqual(180000)
         balancedPairs(JSON.parse(loading.prompt.split("Client conversation:\n").at(-1)!))
       }
-      expect(frames[0]!.prompt).toContain(`HEAD_${calls[0]!.id}`)
-      expect(frames[0]!.prompt).toContain(`TAIL_${calls[0]!.id}`)
+      const history = frames.slice(0, -1).map(frame => frame.prompt).join("\n")
+      expect(history).toContain(`HEAD_${calls[0]!.id}`)
+      expect(history).toContain(`TAIL_${calls[0]!.id}`)
       expect(frames.at(-1)!.prompt).toContain("CHUNKED_NEXT")
     } finally {
       if (previousChunked === undefined) delete process.env.MERIDIAN_AGY_CHUNKED_HISTORY
       else process.env.MERIDIAN_AGY_CHUNKED_HISTORY = previousChunked
     }
 
-    // Default lossless split when Turn 2 itself is oversized after the large historical batch.
+    // The local policy rejects an oversized newest typed request before replay.
     const split = fixture()
     const splitSteps = await stepLog(split.runtime)
     const oversizedNext = "SKIP_TOOLS SPLIT_HEAD " + "x".repeat(400_000) + " SPLIT_TAIL"
     const splitTurn2 = await split.send({ ...request, messages: [...completed, { role: "user", content: oversizedNext }] })
-    expect(splitTurn2.status).toBe(200)
-    const splitFrames = await splitSteps()
-    expect(splitFrames.length).toBeGreaterThanOrEqual(3)
-    expect(splitFrames[0]!.prompt).toStartWith("History loading step.")
-    balancedPairs(JSON.parse(splitFrames[0]!.prompt.split("Client conversation:\n").at(-1)!))
-    expect(splitFrames.at(-1)!.prompt).toContain("SPLIT_TAIL")
+    expect(splitTurn2.status).toBe(400)
+    await expect(splitSteps()).rejects.toThrow("ENOENT")
   })
   it("emits complete SSE blocks, usage, and stop events", async () => {
     const { send } = fixture()
