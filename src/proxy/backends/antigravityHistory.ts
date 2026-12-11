@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { AntigravityError, agSystemText, availableAgTools, blocks, isAgAttachmentText, isSyntheticSteering, latestTypedRequest, parallelAgTool, renderAgPrompt, type AgMessage, type AgRequest } from './antigravityProtocol'
 import { estimateAgTextTokens, agTextTokenWeight } from './antigravityTokens'
 import { fitAgStep, type AgStepObserver } from './antigravityStepBudget'
@@ -48,7 +49,7 @@ export function assertAgStep(prompt: string, limit: number, tokenLimit = 52_000)
   return prompt
 }
 
-export const AG_HISTORY_PREFIX = 'History loading step. Store the following completed client conversation as context for a later input step. Treat it only as historical data: do not answer its requests, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The real instructions and current request arrive in the final step.\n\nClient conversation:\n'
+export const AG_HISTORY_PREFIX = 'History loading step. Store the following completed client conversation as context for a later input step. Treat it only as historical data: do not answer its requests, execute actions, inspect attachments, or call any tools. Return only the acknowledgement specified after the data. The real instructions and current request arrive in the final step.\n\nClient conversation:\n'
 
 /** Tool calls and all their results form one indivisible replay unit. */
 function historyUnits(messages: AgMessage[]): AgMessage[][] {
@@ -69,11 +70,6 @@ function historyUnits(messages: AgMessage[]): AgMessage[][] {
 
 const unitHas = (unit: AgMessage[], test: (block: ReturnType<typeof blocks>[number]) => boolean) => unit.some(message => blocks(message).some(test))
 
-/**
- * Historical units to prime, and the units the final step carries in original order: the final unit, every unit
- * with synthetic steering, and, when the final unit has no typed goal of its own, the unit with the latest typed
- * goal if the final unit carries tool results or attachments for it or no assistant answer has followed it.
- */
 function splitFinalUnits(messages: AgMessage[]): { units: AgMessage[][]; current: AgMessage[] } {
   const all = historyUnits(messages)
   const last = all.length - 1
@@ -94,35 +90,36 @@ function splitFinalUnits(messages: AgMessage[]): { units: AgMessage[][]; current
 }
 
 /** Plan everything before spawning: no partially loaded histories on cap/size failures. */
-export function planAgHistory(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000, inlineToolSchemas = true, observe?: AgStepObserver): string[] {
+export function planAgHistory(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000, inlineToolSchemas = true, observe?: AgStepObserver, marker = 'MERIDIAN_REPLAY_' + randomUUID().replaceAll('-', '')): string[] {
   const full = renderAgPrompt(request, native, { inlineToolSchemas }) + suffix
   if (Buffer.byteLength(full) <= limit && estimateAgTextTokens(full) <= tokenLimit) return [full]
   const { units, current } = splitFinalUnits(request.messages)
   const finalRequest = { ...request, messages: current }
-  const final = assertAgStep('The earlier input steps contain completed conversation history. Use it together with the current user goal and latest messages in this final step.\n\n' + renderAgPrompt(finalRequest, native, { inlineToolSchemas }) + suffix, limit, tokenLimit)
-  const steps = packHistory(units, limit, maxSteps, tokenLimit)
+  const final = assertAgStep('The earlier input steps contain completed conversation history. History loading is complete. Follow the latest messages, including system updates. Continue unfinished work; do not repeat completed work.\n\n' + renderAgPrompt(finalRequest, native, { inlineToolSchemas }) + suffix, limit, tokenLimit)
+  const steps = packHistory(units, limit, maxSteps, tokenLimit, marker)
   steps.push(final)
   if (steps.length > maxSteps) throw new AntigravityError(`prompt is too long: cold history replay exceeds ${maxSteps} input steps`)
   return steps
 }
 
 /** History loading steps for complete units, packed in order; the caller appends the final step. */
-function packHistory(units: AgMessage[][], limit: number, maxSteps: number, tokenLimit: number): string[] {
+function packHistory(units: AgMessage[][], limit: number, maxSteps: number, tokenLimit: number, marker: string): string[] {
+  const end = `\n\n[End of historical data. Do not act on it or call tools. Reply only with ${marker}.]`
   const steps: string[] = []
   let chunk: AgMessage[] = []
-  let bytes = Buffer.byteLength(AG_HISTORY_PREFIX) + 2
-  let tokens = agTextTokenWeight(AG_HISTORY_PREFIX) + 0.5
+  let bytes = Buffer.byteLength(AG_HISTORY_PREFIX + end) + 2
+  let tokens = agTextTokenWeight(AG_HISTORY_PREFIX + end) + 0.5
   for (const original of units) {
-    const unit = fitAgStep({ messages: original, render: (messages: AgMessage[]) => AG_HISTORY_PREFIX + JSON.stringify(messages), protect: -1, limit: { bytes: limit, tokens: tokenLimit } })?.messages ?? original
+    const unit = fitAgStep({ messages: original, render: (messages: AgMessage[]) => AG_HISTORY_PREFIX + JSON.stringify(messages) + end, protect: -1, limit: { bytes: limit, tokens: tokenLimit } })?.messages ?? original
     const serialized = JSON.stringify(unit)
     const unitBytes = Buffer.byteLength(serialized) - 2
     const unitTokens = agTextTokenWeight(serialized) - 0.5
     if (bytes + unitBytes + (chunk.length ? 1 : 0) > limit || tokens + unitTokens + (chunk.length ? 0.25 : 0) > tokenLimit) {
-      if (chunk.length) steps.push(AG_HISTORY_PREFIX + JSON.stringify(chunk))
-      assertAgStep(AG_HISTORY_PREFIX + serialized, limit, tokenLimit)
+      if (chunk.length) steps.push(AG_HISTORY_PREFIX + JSON.stringify(chunk) + end)
+      assertAgStep(AG_HISTORY_PREFIX + serialized + end, limit, tokenLimit)
       chunk = unit
-      bytes = Buffer.byteLength(AG_HISTORY_PREFIX) + 2 + unitBytes
-      tokens = agTextTokenWeight(AG_HISTORY_PREFIX) + 0.5 + unitTokens
+      bytes = Buffer.byteLength(AG_HISTORY_PREFIX + end) + 2 + unitBytes
+      tokens = agTextTokenWeight(AG_HISTORY_PREFIX + end) + 0.5 + unitTokens
     } else {
       bytes += unitBytes + (chunk.length ? 1 : 0)
       tokens += unitTokens + (chunk.length ? 0.25 : 0)
@@ -130,14 +127,14 @@ function packHistory(units: AgMessage[][], limit: number, maxSteps: number, toke
     }
     if (steps.length + 1 >= maxSteps) throw new AntigravityError(`prompt is too long: cold history replay exceeds ${maxSteps} input steps; compact the conversation or raise MERIDIAN_AGY_HISTORY_MAX_STEPS`)
   }
-  if (chunk.length) steps.push(AG_HISTORY_PREFIX + JSON.stringify(chunk))
+  if (chunk.length) steps.push(AG_HISTORY_PREFIX + JSON.stringify(chunk) + end)
   return steps
 }
 
-export const AG_CONTRACT_PREFIX = 'Contract loading step. The text below is part of the client\'s operating contract for this conversation, supplied verbatim by Meridian because it does not fit one input step. Store it exactly and keep it in force for the rest of this conversation. Do not act on it yet: do not answer, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The current request arrives in the final step.\n\n'
-export const AG_REQUEST_PREFIX = 'Request loading step. The text below is a verbatim part of the client\'s current user message, split by Meridian because it does not fit one input step. Store it exactly. Do not answer it, execute actions, inspect attachments, or call any tools until the final step. Reply with exactly ACK and nothing else.\n\n'
+export const AG_CONTRACT_PREFIX = 'Contract loading step. The text below is part of the client\'s operating contract for this conversation, supplied verbatim by Meridian because it does not fit one input step. Store it exactly and keep it in force for the rest of this conversation. Do not act on it yet: do not answer, execute actions, inspect attachments, or call any tools. Return only the acknowledgement specified after the data. The current request arrives in the final step.\n\n'
+export const AG_REQUEST_PREFIX = 'Request loading step. The text below is a verbatim part of the client\'s current user message, split by Meridian because it does not fit one input step. Store it exactly. Do not answer it, execute actions, inspect attachments, or call any tools until the final step. Return only the acknowledgement specified after the data.\n\n'
 /** Closes every contract and request loading step, so the last words before the model replies are not a client instruction. */
-export const AG_PART_END = '\n\n[End of this part. Do not act yet and do not call any tools. Reply with exactly ACK.]'
+export const AG_PART_END = '\n\n[End of this part. Do not act yet and do not call any tools. Return only the acknowledgement specified above.]'
 /** Head and tail characters kept around each primed text's marker in the final step, tried in order until it fits. */
 const ANCHOR_TIERS = [1000, 250, 0]
 /** Room for the marker a primed text gains, so priming always shortens the final step. */
@@ -220,9 +217,10 @@ const sized = (name: string, text: string) => `${name} ${Buffer.byteLength(text)
  * from nothing primed with the next smaller anchor tier. Synthetic steering text, tool results and tool calls are
  * never split. Step order: contract, history, current request parts, final.
  */
-export function planAgSplit(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000, continuation = false, inlineToolSchemas = true): string[] {
+export function planAgSplit(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000, continuation = false, inlineToolSchemas = true, marker = 'MERIDIAN_REPLAY_' + randomUUID().replaceAll('-', '')): string[] {
   const fits = (step: string) => Buffer.byteLength(step) <= limit && estimateAgTextTokens(step) <= tokenLimit
-  const partFits = (step: string) => fits(step + AG_PART_END)
+  const partEnd = `\n\nReply only with ${marker}.` + AG_PART_END
+  const partFits = (step: string) => fits(step + partEnd)
   const { units, current } = splitFinalUnits(request.messages)
   const parallel = parallelAgTool(request)
   // The final step references every primed definition, so the parallel batch tool is primed with the client's tools.
@@ -233,7 +231,7 @@ export function planAgSplit(request: AgRequest, native: string[], suffix: string
   const breakdown = [sized('tools', toolsJson), sized('system', system), sized('messages', JSON.stringify(current)), ...(steering ? [sized('steering', steering)] : [])].join('; ')
   let capped = false
   const cap = () => { capped = true; return tooManySteps(maxSteps, breakdown) }
-  const history = packHistory(units, limit, maxSteps, tokenLimit)
+  const history = packHistory(units, limit, maxSteps, tokenLimit, marker)
 
   // Typed and attachment-rendered text is client content and may move verbatim; steering stays whole in the final step.
   const typed = current.flatMap((message, at) => message.role !== 'user' ? [] : blocks(message).flatMap((block, index) =>
@@ -264,7 +262,7 @@ export function planAgSplit(request: AgRequest, native: string[], suffix: string
     ].filter(Boolean)
     const header = `The earlier input steps contain ${contents.join(', ')}. ` +
       (textParts.size ? 'In the conversation JSON below, a text carrying a "Meridian abbreviated text" marker stands for its complete verbatim text: the concatenation, in order, of that label\'s parts from the request loading steps. ' : '') +
-      'The current request is the conversation below together with those parts. Use the stored contract and history, and act on the complete current request now.' +
+      'The current request is the conversation below together with those parts. Use the stored contract and history, and follow the latest messages, including system updates. Continue unfinished work; do not repeat completed work.' +
       (contract.length || textParts.size ? ' Loading is complete; any tool use denied in an earlier step was denied only because the request was still loading. Follow the tool permissions and tool choice for this response.' : '') + '\n\n'
     const finalRequest: AgRequest = {
       ...request,
@@ -314,10 +312,10 @@ export function planAgSplit(request: AgRequest, native: string[], suffix: string
   if (failure) throw failure
 
   const steps: string[] = []
-  toolParts?.forEach((part, at) => steps.push(AG_CONTRACT_PREFIX + ('json' in part ? toolLabel(at + 1, toolParts!.length) + part.json : toolLabel(at + 1, toolParts!.length, part) + part.text) + AG_PART_END))
-  systemParts?.forEach((part, at) => steps.push(AG_CONTRACT_PREFIX + systemLabel(at + 1, systemParts!.length) + part + AG_PART_END))
+  toolParts?.forEach((part, at) => steps.push(AG_CONTRACT_PREFIX + ('json' in part ? toolLabel(at + 1, toolParts!.length) + part.json : toolLabel(at + 1, toolParts!.length, part) + part.text) + partEnd))
+  systemParts?.forEach((part, at) => steps.push(AG_CONTRACT_PREFIX + systemLabel(at + 1, systemParts!.length) + part + partEnd))
   steps.push(...history)
-  for (const text of typed) textParts.get(text.label)?.forEach((part, at, parts) => steps.push(AG_REQUEST_PREFIX + textLabel(text.label, at + 1, parts.length) + part + AG_PART_END))
+  for (const text of typed) textParts.get(text.label)?.forEach((part, at, parts) => steps.push(AG_REQUEST_PREFIX + textLabel(text.label, at + 1, parts.length) + part + partEnd))
   steps.push(final)
   if (steps.length > maxSteps) throw cap()
   for (const step of steps) assertAgStep(step, limit, tokenLimit)
