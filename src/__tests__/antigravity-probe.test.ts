@@ -37,7 +37,7 @@ function fixture(mode = 'once', settings?: Record<string, unknown>) {
 const root = process.env.AG_PROBE_ROOT, mode = process.env.AG_PROBE_MODE;
 const log = path.join(root, 'calls');
 fs.appendFileSync(log, JSON.stringify({args:process.argv.slice(2),pid:process.pid})+'\\n');
-if(process.argv[2] === '--version') { console.log('1.5.13'); }
+if(process.argv[2] === '--version') { console.log('1.5.27'); }
 else {
  const counter=path.join(root,'count'); const count=fs.existsSync(counter)?Number(fs.readFileSync(counter,'utf8')):0;
  fs.writeFileSync(counter,String(count+1));
@@ -235,12 +235,12 @@ describe.skipIf(process.platform === 'win32')('Antigravity read-only subscriptio
       expect(runtime.runs.size).toBe(0)
     } finally { await runtime.close() }
   })
-  it('lets agy keep the full model window unless the operator sets AGY_CLI_AUTO_COMPACT_OVERRIDE', async () => {
+  it('defaults auto compaction to 95% unless the operator overrides it', async () => {
     const previous = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE
     try {
       delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE
       const defaults = new AntigravityRuntime({ executable: process.execPath })
-      try { expect(defaults.childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('100%') } finally { await defaults.close() }
+      try { expect(defaults.childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('95%') } finally { await defaults.close() }
       process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = '800K'
       const pinned = new AntigravityRuntime({ executable: process.execPath })
       try { expect(pinned.childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('800K') } finally { await pinned.close() }
