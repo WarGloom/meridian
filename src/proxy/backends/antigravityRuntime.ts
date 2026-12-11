@@ -17,7 +17,7 @@ import { createInterface } from "node:readline"
 import { z } from "zod"
 import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, blocks, latestTypedRequest, renderAgPrompt, contractKey, exactHistoryKey, historyKey, sameAgLiveProcessContract, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
 import { agHistoryLimits, planAgHistory, planAgSplit } from "./antigravityHistory"
-import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
+import { AG_IMAGE_TOKENS, countAgImages, estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { AgStepBudgetError, assertAgStep, fitAgStep, fitsAgStep, type AgStepChange, type AgStepObserver } from "./antigravityStepBudget"
 import { renderAgColdTrim } from "./antigravityColdTrim"
 
@@ -661,7 +661,9 @@ export class AntigravityRun {
   async accept(results: AgResult[], clientMessages: AgMessage[], observe: AgStepObserver): Promise<"accepted" | "replay"> {
     this.continuation = "tool-result"
     if (results.length !== this.delivered.length || results.some(result => !this.delivered.some(call => call.id === result.tool_use_id))) throw new AntigravityError("Tool results must match the entire delivered batch", 409)
-    if (hasAgImages([{ role: "user", content: results }, ...clientMessages]) && !this.runtime.options.allowToolBridge) throw new AntigravityError("Images require explicit MERIDIAN_AGY_ALLOW_TOOL_BRIDGE=1")
+    const incoming: AgMessage[] = [{ role: "user", content: results }, ...clientMessages]
+    if (hasAgImages(incoming) && !this.runtime.options.allowToolBridge) throw new AntigravityError("Images require explicit MERIDIAN_AGY_ALLOW_TOOL_BRIDGE=1")
+    const imageTokens = countAgImages(incoming) * AG_IMAGE_TOKENS
     this.resumeModelTimer()
     // Prepare the whole batch before resolving anything: malformed attachments
     // must never partially execute a continuation.
@@ -669,24 +671,13 @@ export class AntigravityRun {
     for (const result of results) prepared.push(await this.attachments!.toolResult(result))
     const messages = await this.attachments!.messages(clientMessages)
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
-    const batchMessages: AgMessage[] = [{ role: "user", content: prepared }, ...messages]
-    const render = ([first, ...followup]: AgMessage[]) => JSON.stringify({ results: first?.content, messages: followup })
-    const limit = { bytes: this.runtime.promptBytes, tokens: this.runtime.historyLimits.stepTokens }
-    const full = render(batchMessages)
-    // agy can spill large MCP replies into internal files outside the deny hook's
-    // allowlist. Replay completed client history before delivering any result.
-    if (!fitsAgStep(full, limit) && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents) return "replay"
-    const toolNames = new Map(this.delivered.map(call => [call.id, call.name]))
-    const fit = fitAgStep({ messages: batchMessages, render, protect: latestTypedRequest(batchMessages), limit, observe, toolNames })
-    const batch = fit?.prompt ?? assertAgStep(full, limit)
-    const wire = fit?.messages ?? batchMessages
-    const reduced = wire[0] ? blocks(wire[0]).filter(block => block.type === "tool_result") : []
-    this.checkContext(batch, this.request.max_tokens)
+    const batch = JSON.stringify({ results: prepared, messages })
+    if (!this.contextFits(estimateAgTextTokens(batch) + imageTokens, this.request.max_tokens)) throw new AgStepBudgetError(Buffer.byteLength(batch), "prompt is too long: Antigravity cannot fit this input in the remaining budget; compact the conversation", false)
     // Stage every MCP spill file before resolving or consuming any call: if the
     // conversation attachment cap rejects one reply, nothing is delivered.
     const replies = new Map<string, AgToolReply>()
     for (let index = 0; index < results.length; index++) {
-      replies.set(results[index]!.tool_use_id, { ...reduced[index]!, clientMessages: index === 0 ? wire.slice(1) : [] })
+      replies.set(results[index]!.tool_use_id, { ...prepared[index]!, clientMessages: index === 0 ? messages : [] })
     }
     const stagedStandalone = new Map<string, string>()
     const touchedBatches = new Set<AgPendingBatch>()
@@ -703,7 +694,7 @@ export class AntigravityRun {
       }
     }
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
-    const batchTokens = estimateAgTextTokens(batch) + 32
+    const batchTokens = estimateAgTextTokens(batch) + 32 + imageTokens
     this.writtenTokens += batchTokens
     this.resultsSinceReport += batchTokens
     this.activitySinceReport = true

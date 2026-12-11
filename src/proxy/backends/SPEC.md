@@ -316,19 +316,18 @@ rendered continuation is checked again before Meridian writes it. When either
 check finds that a continuation would exceed the budget, retire the cached
 process and start a bounded fresh replay in the same request. Do not partially
 resolve an oversized client tool batch.
-The 180,000-byte default applies to cold replay, warm input and live tool
-results. An oversized newest typed instruction fails with a non-retryable 400
+The 180,000-byte default applies to cold replay and warm stdin input. Live
+tool results travel over MCP and are not subject to the stdin step limit.
+Their full content counts against the context budget and attachment limit.
+An oversized newest typed instruction fails with a non-retryable 400
 before changing the conversation. If that message needs reduction as part of
 a later request's history, keep its head and tail and mark the omitted bytes.
 Reduce tool result text largest-first, only until the frame fits. The marker
 includes the tool name, call ID, original UTF-8 bytes and omitted UTF-8 bytes. Retain result IDs,
 pairing, and non-text blocks; do not change the client history used for replay
-identity. For an over-budget live batch without native tool grants, close the
-pending process before delivering results and replay the completed batch in a
-bounded stdin step. When native tools are granted, reduce the batch in place
-instead of replaying potential side effects. Accepted live results, including
-those reduced to fit the step budget, still use the separate MCP inline limit
-and the allow-listed file delivery above. Emit one count-and-byte summary per request that reduces or rejects
+identity. Stage all live MCP spill files before consuming any result in the
+batch. If the live owner is lost, completed results use bounded cold replay.
+Emit one count-and-byte summary per request that reduces or rejects
 input, never the payload.
 
 Each CLI process receives non-empty top-level client system text once, as a

@@ -323,7 +323,7 @@ describe("Antigravity context budgeting", () => {
     expect(await steps()).toHaveLength(1)
   })
 
-  it.each([false, true])("fits an over-budget pending batch without losing correlation (native grant: %s)", async native => {
+  it.each([false, true])("delivers an oversized live batch intact and in order (native grant: %s)", async native => {
     const { send, steps, runtime } = await fixture(undefined, false, true, native)
     const messages = [text("PARALLEL2 Run lookup")]
     const first = await send(messages)
@@ -337,17 +337,10 @@ describe("Antigravity context budgeting", () => {
     }])
     expect(result.status).toBe(200)
     const answer = (await result.json() as { content: { text: string }[] }).content.map(block => block.text).join("")
-    const marker = /\n\[Meridian: Tool result "lookup" \(call "([^"\n]+)"\), (\d+) original bytes, (\d+) bytes omitted\.[^\n]+\]\n/.exec(answer)
-    expect(marker?.[1]).toBe(calls[0]?.id)
-    expect(Number(marker?.[2])).toBe(Buffer.byteLength(large))
-    expect(answer.match(/bytes omitted/g)).toHaveLength(1)
-    const [head, tail] = answer.split(marker?.[0] ?? "INVALID_MARKER")
-    expect(head).toMatch(/^HEAD!😀+/u)
-    expect(tail).toMatch(/😀+!TAIL[|]SMALL_RESULT$/u)
-    expect(Number(marker?.[3])).toBe(Buffer.byteLength(large) - Buffer.byteLength((head ?? "") + (tail ?? "").replace(/\|SMALL_RESULT$/, "")))
+    expect(answer).toBe(large + "|SMALL_RESULT")
     expect(answer.isWellFormed()).toBe(true)
-    expect(await steps()).toHaveLength(native ? 1 : 2)
-    expect(runtime.requests[0]?.continuation).toBe(native ? "tool-result" : "history-replay")
+    expect(await steps()).toHaveLength(1)
+    expect(runtime.requests[0]?.continuation).toBe("tool-result")
   })
 
   it("rejects the newest oversized message but fits it as historical input on the next request", async () => {
