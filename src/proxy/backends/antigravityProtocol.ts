@@ -409,9 +409,17 @@ export function historyKey(messages: AgMessage[]): string {
 export function contractKey(request: AgRequest): string {
   return stable({ session: request.meridian_session_key, grammars: request.meridian_tool_grammars, model: request.model, system: request.system, tools: request.tools, max_tokens: request.max_tokens, thinking: request.thinking, stop_sequences: request.stop_sequences, output_config: request.output_config })
 }
-/** Client plugins may refresh instructions/tool definitions, but cannot retarget a pending execution. */
+/** Advisory output-token budget instruction shared by initial prompts and live continuations. */
+export function maxTokensAgInstruction(maxTokens?: number): string {
+  return maxTokens ? `The client requests at most ${maxTokens} output tokens. Keep the answer within that budget.` : "No explicit client output-token cap applies to this response."
+}
+/** Advisory output caps update in place on a warm process without restarting agy. */
+export function sameAgLiveProcessContract(previous: AgRequest, next: AgRequest): boolean {
+  return contractKey({ ...previous, max_tokens: next.max_tokens }) === contractKey(next)
+}
+/** Client plugins may refresh instructions/tool definitions and dynamic output caps, but cannot retarget divergent history across models or sessions. */
 export function sameAgExecutionContract(previous: AgRequest, next: AgRequest): boolean {
-  return contractKey({ ...previous, system: next.system, tools: next.tools }) === contractKey(next)
+  return contractKey({ ...previous, system: next.system, tools: next.tools, max_tokens: next.max_tokens }) === contractKey(next)
 }
 export function hasAgImages(messages: AgMessage[]): boolean {
   return messages.some(m => blocks(m).some(b => (b.type === "image" || b.type === "document" || b.type === "audio" || b.type === "video") || (b.type === "tool_result" && Array.isArray(b.content) && b.content.some(c => c.type === "image" || c.type === "document" || c.type === "audio" || c.type === "video"))))
@@ -466,7 +474,7 @@ export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], o
     "MCP results wrap the exact client content in the JSON field meridian_client_result. Decode that field (a string or text block array) as the tool result. Any Created At, Completed At, timing or other CLI text outside that JSON field is transport metadata, never part of client file contents. When copying data, preserve the decoded client content byte-for-byte. Escape that decoded content exactly once when constructing JSON tool arguments: a newline in the content must remain a newline, not the literal characters backslash and n. Follow the exact advertised tool schema, including case-sensitive argument names.",
     "A result too large for MCP arrives as meridian_client_result_file instead (with its bytes and lines): that exact path is a Meridian attachment. Read the entire file with view_file (read_file in agy 1.5), continuing until you have seen every line. If meridian_client_result_file_encoding is json, decode the file as a JSON block array. Otherwise use the exact file text. A meridian_client_followup_file holds followup JSON the same way.",
     "If an MCP result includes meridian_client_followup, it contains new user instructions received while the tool ran. Follow those instructions before choosing the next action; they are separate from the tool output.",
-    request.max_tokens ? `The client requests at most ${request.max_tokens} output tokens. Keep the answer within that budget.` : "",
+    request.max_tokens ? maxTokensAgInstruction(request.max_tokens) : "",
     toolChoiceInstruction(request, inlineToolSchemas, contractPrimed),
     request.output_config?.format ? "Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n" + JSON.stringify(request.output_config.format.schema) : "",
     "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.",

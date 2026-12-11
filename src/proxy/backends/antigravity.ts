@@ -17,7 +17,7 @@ import { hasValidApiKey } from "../auth"
 import { headerSettingsResponse, healthHostname } from "../../headerSettings"
 import { AG_VALIDATED_CLI_VERSION, AntigravityRuntime, type AntigravityRun } from "./antigravityRuntime"
 import { AgStepBudgetError, type AgStepObserver } from "./antigravityStepBudget"
-import { AntigravityError, AgPoolFailure, completeToolBatch, forcedAgTool, toolChoiceInstruction, blocks, latestTypedRequest, contractKey, historyKey, sameAgExecutionContract, parseAgRequestWithMeta, resolveAgRequest, type AgBlock, type AgResult, type AgRequest } from "./antigravityProtocol"
+import { AntigravityError, AgPoolFailure, completeToolBatch, forcedAgTool, maxTokensAgInstruction, toolChoiceInstruction, blocks, latestTypedRequest, contractKey, historyKey, sameAgExecutionContract, sameAgLiveProcessContract, parseAgRequestWithMeta, resolveAgRequest, type AgBlock, type AgResult, type AgRequest } from "./antigravityProtocol"
 
 const POOL_SESSION_PREFIX = "@meridian/claude-pool/"
 
@@ -144,17 +144,22 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
         }
         return recoverResults(body, signal, continuationResults, observe, run, "history-replay")
       }
-      if (run.contract !== contractKey(body)) {
+      if (!sameAgLiveProcessContract(run.request, body)) {
         if (!sameAgExecutionContract(run.request, body)) throw new AntigravityError("Pending Antigravity tool continuation changed its model, session or execution controls", 409, "invalid_request_error", undefined, false)
         // A fresh official process installs the new MCP catalog and deny hook.
         // The old pending call never receives a result under a changed context.
         return recoverResults(body, signal, continuationResults, observe, run)
       }
       const followup = suffix.map(message => ({ ...message, content: blocks(message).filter(b => b.type === "text" || b.type === "image" || b.type === "document" || b.type === "audio" || b.type === "video") })).filter(message => message.content.length > 0)
+      if (run.request.max_tokens !== body.max_tokens) {
+        followup.push({ role: "user", content: [{ type: "text", text: maxTokensAgInstruction(body.max_tokens) }] })
+      }
       if (JSON.stringify(run.request.tool_choice) !== JSON.stringify(body.tool_choice)) {
         followup.push({ role: "user", content: [{ type: "text", text: toolChoiceInstruction(body, runtime.options.inlineToolSchemas) }] })
       }
+      run.request.max_tokens = body.max_tokens
       run.request.tool_choice = body.tool_choice
+      run.contract = contractKey(body)
       run.busy = true
       run.history = body.messages
       try {

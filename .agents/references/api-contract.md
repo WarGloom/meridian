@@ -184,8 +184,13 @@ backend guide and integrations for supported retry boundaries (#1073).
 
 Antigravity intentionally relaxes #1074's changed-delivered-history/batch rule:
 a validated complete client history may retire and join its single idle owner
-before cold replay, with matching model/session/execution controls and native
-grants disabled. Known completed IDs without live owners may be included; active
+before cold replay, with matching model/session/non-`max_tokens` execution controls and native
+grants disabled. Advisory `max_tokens` updates continue in place on live pending
+tool turns and warm reusable turns without restarting `agy`, and are permitted
+during instruction, tool-catalog, or completed-history replays, while model,
+session and non-`max_tokens` execution controls must still match when an idle
+live owner holds the pending batch.
+Known completed IDs without live owners may be included; active
 responses and mixed live owners still conflict. This recovers production Claude
 Code dropped-stream histories without re-executing the old pending call.
 Exact consumed-result continuations can retry after joined 401/408/429/499/5xx

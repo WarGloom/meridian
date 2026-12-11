@@ -197,12 +197,17 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
       { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]!.id, content: "receipt" }] },
     ] }
     const old = [...runtime.runs.values()][0]!
-    for (const change of [{ model: "fixture-model-high" }, { meridian_session_key: "other" }, { max_tokens: 200 }]) {
+    for (const change of [{ model: "fixture-model-high" }, { meridian_session_key: "other" }]) {
       const rejected = await send({ ...body, ...change })
       expect(rejected.status).toBe(409)
       expect(await rejected.text()).toContain("changed its delivered history or tool batch")
       expect(runtime.runs.has(old.id)).toBe(true)
     }
+    const maxTokensUpdated = await send({ ...body, max_tokens: 200 })
+    expect(maxTokensUpdated.status).toBe(200)
+    await old.settled
+    expect(runtime.runs.has(old.id)).toBe(false)
+    expect(runtime.requests[0]?.continuation).toBe("history-replay")
   })
 
   it("keeps consumed-result protection after a new tool batch overflows a dropped stream", async () => {
