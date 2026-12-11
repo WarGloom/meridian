@@ -831,8 +831,8 @@ export class AntigravityRuntime {
     for (const json of this.state?.list('native') ?? []) this.nativeActivity.push(nativeSchema.parse(JSON.parse(json)))
     } catch (error) { this.state?.close(); throw error }
     this.childEnv = { ...process.env }
-    this.childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE ??= "100%"
     for (const key of Object.keys(this.childEnv)) if (/^(GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GENAI_USE_.*|GOOGLE_GEMINI_BASE_URL|ANTHROPIC_.*|OPENAI_.*|OPENROUTER_.*|AZURE_OPENAI_.*|MERIDIAN_API_KEY)$/.test(key)) delete this.childEnv[key]
+    this.childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE ??= "95%"
   }
   record(exchange: AgExchange, persist = true): void {
     if (persist) try { this.state?.put('exchanges', exchange.requestId, '', JSON.stringify(exchange), Date.now() + 30 * 86400000, 10000, 8 * 1024 * 1024) } catch (error) { this.stateError = String(error) }
