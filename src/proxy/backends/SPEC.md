@@ -340,16 +340,13 @@ and retention rules and are not on the file-read allowlist. Non-empty system
 text over 600,000 UTF-8 bytes returns a non-retryable 400. This is Meridian's
 bound, not a measured CLI limit. Requests without system text render as before.
 
-Gemini 3.8 Flash and the Gemini 4 Argon, Carbon, Hydrogen, and Neon variants
-use 1,000,000 estimated tokens against their reported 1,048,576-token
-window. The measured Claude 4.6 slugs (`claude-sonnet-4-6` and
-`claude-opus-4-6-thinking`) use 230,000 against 250,000. The measured
-`gpt-oss-120b-medium` uses 120,000 against 131,072. Claude 5.5, Gemini
-orchestrators, and other model IDs retain the 480,000-token fallback.
-An explicit startup override can be at most 1,048,576 and applies to all IDs.
-By default, Meridian asks agy to delay auto-compaction until the full model
-window so that its warm passthrough history can extend beyond agy's default
-checkpoint. An explicit `AGY_CLI_AUTO_COMPACT_OVERRIDE` takes precedence.
+Measured per-family context budgets derived from `agy 1.5.28` ACP windows:
+- Gemini (`gemini-4-*`, `gemini-3.8-*`, `gemini-pro-orchestrator*`): 1,016,000 estimated tokens (from 1,048,576 ACP window).
+- Claude 5.5 (`claude-opus-5-5*`, `claude-sonnet-5-5*`): 968,000 estimated tokens (from 1,000,000 ACP window).
+- `gpt-oss-120b-medium`: 120,000 estimated tokens (from 131,072 ACP window).
+- `claude-sonnet-4-6` and `claude-opus-4-6-thinking`: 230,000 estimated tokens.
+- Unrecognized model IDs: 480,000 conservative fallback.
+An explicit `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` override (1–1,048,576) applies across model IDs. Child `agy` processes default `AGY_CLI_AUTO_COMPACT_OVERRIDE=95%` when unset so client-owned compaction precedes native CLI compaction.
 
 Cold replay uses one input when it fits. The runtime limit is the lower of the prompt limit and history-step limit: 180,000 UTF-8 bytes by default, with a 190,000-byte ceiling. On overflow, a request with a workspace agent tries bounded multi-step replay before single-step trimming. If the replay plan exceeds the step count or context budget, Meridian uses single-step trimming instead. Set `MERIDIAN_AGY_CHUNKED_HISTORY=1` to enable the same path without an agent. Structured output and native capabilities still use the single-input policy. Single-step trimming retains the latest user request and intact tool pairs, using middle omission or dropping older completed units when necessary. Multi-step replay sends complete historical units, denies actions during priming, and requires a new indexed input marker for each step. It does not expose priming text or usage as the final answer. Priming failures do not retry automatically; a completed priming step need not emit a visible acknowledgement. When the newest unit is a tool batch, the final input also carries the latest typed user goal in its own complete unit. A newest unit, tool-result batch, or client contract that cannot fit remains an explicit 400 `prompt is too long`; Meridian does not answer from a partial request.
 

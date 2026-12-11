@@ -223,19 +223,22 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
 | `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | Optional lower UTF-8 byte bound. `0` disables this secondary bound, not `MERIDIAN_AGY_HISTORY_STEP_BYTES`. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
-| `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `480000` | Estimated context safety budget derived from a 512K model window; 1–512000. Includes an output reserve. This is not a provider limit or a retention guarantee. |
+| `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | per-model (`1016000` / `968000` / `120000` / `480000`) | Estimated context safety budget; 1–1048576. Includes an output reserve. This is not a provider limit or a retention guarantee. |
 | `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to enable bounded multi-step cold replay also for eligible requests without a workspace agent. |
 | `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | UTF-8 byte bound for all agy inputs, including warm client tool batches; 1–190000. |
-| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total multi-step replay inputs including the final request; 1–64. |
+| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `24` | Total multi-step replay inputs including the final request; 1–64. |
 
-The context safety budget is selected before cold replay and continuation.
-Gemini 3.8 Flash and the Gemini 4 Argon, Carbon, Hydrogen, and Neon variants
-use 1,000,000 estimated tokens below the reported 1,048,576-token window.
-The measured Claude 4.6 slugs (`claude-sonnet-4-6` and
-`claude-opus-4-6-thinking`) use 230,000 below their reported 250,000-token
-window. `gpt-oss-120b-medium` uses 120,000 below its reported 131,072-token
-window. Other IDs, including Claude 5.5 and Gemini orchestrator routes, use
-480,000. An explicit `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` applies to every model.
+`claude-sonnet-4-6` and `claude-opus-4-6-thinking` use 230,000 tokens.
+The context safety budget is selected before cold replay and continuation based
+on measured ACP windows (`agy 1.5.28`): Gemini routes (`gemini-4-*`,
+`gemini-3.8-*`, `gemini-pro-orchestrator*`) default to 1,016,000 tokens below
+their 1,048,576-token window; Claude 5.5 (`claude-opus-5-5*`,
+`claude-sonnet-5-5*`) defaults to 968,000 tokens below its 1,000,000-token
+window; `gpt-oss-120b-medium` defaults to 120,000 tokens below its 131,072-token
+window; unrecognized model IDs keep a 480,000-token conservative fallback. An
+explicit `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` applies to all models on that
+instance. Child `agy` processes default `AGY_CLI_AUTO_COMPACT_OVERRIDE=95%`
+when unset so client compaction precedes native CLI compaction.
 
 Meridian keeps the head and tail of oversized historical text and tool results and marks the omission. An oversized new typed message returns a 400: shorten it or put the content into a file and reference the file.
 
@@ -731,9 +734,10 @@ avoiding the former 2-token/char overestimate on Cyrillic while keeping a
 conservative allowance for dense CJK/emoji and an empirical safety margin across the measured Arabic/Hebrew prose samples (the estimate is not a strict upper bound for arbitrary input). With the
 default settings, a CJK-only input
 around 54 KB may still need splitting even though it fit the older byte guard.
-The 52,000-token step estimate leaves a margin below the observed
-64,000-token single-step limit. The separate model context budgets also apply
-to history that spans multiple input steps.
+The 52,000 single-step default and per-family context budgets (`1,016,000`
+Gemini, `968,000` Claude 5.5, `120,000` GPT-OSS 120B, `480,000` fallback) leave
+safety margins below the observed 64,000 single-step limit and measured model
+windows (`1,048,576`, `1,000,000`, and `131,072`), respectively.
 
 Optional chunking sends old history in separate priming inputs with tools
 disabled. Each completed input must be identified before the next is sent.
