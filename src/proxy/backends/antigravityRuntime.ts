@@ -116,6 +116,9 @@ export class AntigravityRun {
   private replayInputIndex?: number
   private replaySeenIndex = -1
   private replayFinalText = false
+  private readonly replayMarker = "MERIDIAN_REPLAY_" + randomUUID().replaceAll("-", "")
+  private replayText = ""
+  private replayTextDecided = false
   private writtenTokens = 0
   private readonly agentSystem: string
   private outputTokens = 0
@@ -191,7 +194,7 @@ export class AntigravityRun {
       !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents) {
       const changes: AgStepChange[] = []
       try {
-        const steps = planAgHistory(request, native, this.promptSuffix, limit.bytes, limits.maxSteps, limit.tokens, this.runtime.options.inlineToolSchemas, (change: AgStepChange) => changes.push(change))
+        const steps = planAgHistory(request, native, this.promptSuffix, limit.bytes, limits.maxSteps, limit.tokens, this.runtime.options.inlineToolSchemas, (change: AgStepChange) => changes.push(change), this.replayMarker)
         if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, this.writtenTokens) + (request.max_tokens ?? 8192) <= contextTokens) {
           changes.forEach(observe)
           return steps
@@ -202,7 +205,7 @@ export class AntigravityRun {
         // try the lossless current-request split before cold trimming.
         if (!(error instanceof AgStepBudgetError) && !(error instanceof AntigravityError)) throw error
         try {
-          const split = planAgSplit(request, native, this.promptSuffix, limit.bytes, limits.maxSteps, limit.tokens, this.restored !== undefined, this.runtime.options.inlineToolSchemas)
+          const split = planAgSplit(request, native, this.promptSuffix, limit.bytes, limits.maxSteps, limit.tokens, this.restored !== undefined, this.runtime.options.inlineToolSchemas, this.replayMarker)
           if (split.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, this.writtenTokens) + (request.max_tokens ?? 8192) <= contextTokens) {
             return split
           }
@@ -325,11 +328,14 @@ export class AntigravityRun {
       this.attachments = new AgAttachments(this.workspace, this.attachmentAbort.signal, this.runtime.maxAttachmentBytes)
       const messages = await this.attachments.messages(this.request.messages.slice(this.restored?.count ?? 0))
       this.steps = this.plan(this.framed({ ...this.request, messages }), observe)
+      if (this.steps.length > 1 && (JSON.stringify(this.request).includes(this.replayMarker) || JSON.stringify(messages).includes(this.replayMarker))) {
+        throw new AntigravityError("Antigravity history acknowledgement conflicts with client data", 400, "invalid_request_error", undefined, false)
+      }
       if (this.loadingHistory) await writeFile(join(this.workspace, "history-loading"), "", { mode: 0o600 })
       await writeFile(join(this.workspace, "policy-audit.jsonl"), "", { mode: 0o600 })
       const hookPath = join(this.workspace, "policy.cjs")
       // Permit client MCP dispatch, exact supplied image reads, or schema submission.
-      await writeFile(hookPath, `let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{try{const p=JSON.parse(input);const t=p.toolCall;const a=t?.args;const fs=require('node:fs');const loading=fs.existsSync(${JSON.stringify(join(this.workspace, 'history-loading'))});const allowed=!loading&&((${agNativeAllowed.toString()})(t?.name,a,${JSON.stringify(agNativeTools(this.runtime.options))},${!!this.runtime.options.allowNativeBrowser},${!!this.runtime.options.allowNativeSubagents})||(t?.name==='call_mcp_tool'&&a?.ServerName==='meridian_client'&&${JSON.stringify(tools.map(t => t.name))}.includes(a?.ToolName))||(t?.name==='finish'&&${Boolean(this.request.output_config?.format)})||((t?.name==='view_file'||t?.name==='read_file')&&JSON.parse(fs.readFileSync(${JSON.stringify(join(this.workspace, 'attachment-paths.json'))},'utf8')).includes(t?.name==='read_file'?a?.Path:a?.AbsolutePath)));const audit=${JSON.stringify(join(this.workspace, 'policy-audit.jsonl'))};if(!fs.existsSync(audit)||fs.statSync(audit).size<65536)fs.appendFileSync(audit,JSON.stringify({name:t?.name,...(t?.name==='call_mcp_tool'?{...(typeof a?.ServerName==='string'?{serverName:a.ServerName}:{}),...(typeof a?.ToolName==='string'?{toolName:a.ToolName}:{})}:{}),allowed,conversationId:p.conversationId})+'\\n',{mode:384});console.log(JSON.stringify({decision:allowed?'allow':'deny',reason:loading?'History loading step: tools are disabled; reply ACK only':'Meridian restricts tools to client dispatch, supplied attachments, schema submission and operator-enabled native capabilities'}));}catch(e){console.log(JSON.stringify({decision:'deny',reason:'Invalid Meridian hook payload'}));}});`)
+      await writeFile(hookPath, `let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{try{const p=JSON.parse(input);const t=p.toolCall;const a=t?.args;const fs=require('node:fs');const loading=fs.existsSync(${JSON.stringify(join(this.workspace, 'history-loading'))});const allowed=!loading&&((${agNativeAllowed.toString()})(t?.name,a,${JSON.stringify(agNativeTools(this.runtime.options))},${!!this.runtime.options.allowNativeBrowser},${!!this.runtime.options.allowNativeSubagents})||(t?.name==='call_mcp_tool'&&a?.ServerName==='meridian_client'&&${JSON.stringify(tools.map(t => t.name))}.includes(a?.ToolName))||(t?.name==='finish'&&${Boolean(this.request.output_config?.format)})||((t?.name==='view_file'||t?.name==='read_file')&&JSON.parse(fs.readFileSync(${JSON.stringify(join(this.workspace, 'attachment-paths.json'))},'utf8')).includes(t?.name==='read_file'?a?.Path:a?.AbsolutePath)));const audit=${JSON.stringify(join(this.workspace, 'policy-audit.jsonl'))};if(!fs.existsSync(audit)||fs.statSync(audit).size<65536)fs.appendFileSync(audit,JSON.stringify({name:t?.name,...(t?.name==='call_mcp_tool'?{...(typeof a?.ServerName==='string'?{serverName:a.ServerName}:{}),...(typeof a?.ToolName==='string'?{toolName:a.ToolName}:{})}:{}),allowed,conversationId:p.conversationId})+'\\n',{mode:384});console.log(JSON.stringify({decision:allowed?'allow':'deny',reason:loading?${JSON.stringify('History loading step: tools are disabled; reply only with ' + this.replayMarker)}:'Meridian restricts tools to client dispatch, supplied attachments, schema submission and operator-enabled native capabilities'}));}catch(e){console.log(JSON.stringify({decision:'deny',reason:'Invalid Meridian hook payload'}));}});`)
       await writeFile(join(this.workspace, ".agents/hooks.json"), JSON.stringify({ meridian_policy: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: agHookCommand(process.execPath, hookPath), timeout: 5 }] }] } }))
       await writeFile(join(this.workspace, ".agents/mcp_config.json"), JSON.stringify({ mcpServers: {
         meridian_client: { serverUrl: `${this.runtime.mcpUrl}/${this.id}` },
@@ -447,13 +453,27 @@ export class AntigravityRun {
           if ((step?.step_type === "tool" || step?.step_type === "subagent") && step.tool_name && agNativeTools(this.runtime.options).includes(step.tool_name)) this.runtime.recordNative({ runId: this.id, name: step.tool_name, state: step.state ?? "unknown", timestamp: Date.now() })
           if (step?.step_type === "agent_response" && step.text_delta && !this.request.output_config?.format) {
             if (step.text_delta.trim()) this.replayFinalText = true
-            this.queue.push({ kind: "text", text: step.text_delta })
+            if (this.steps.length > 1 && !this.replayTextDecided) {
+              this.replayText += step.text_delta
+              const trimmed = this.replayText.trimStart()
+              if (!this.replayMarker.startsWith(trimmed) && !(trimmed.startsWith(this.replayMarker) && trimmed.slice(this.replayMarker.length).trim() === "")) {
+                this.replayTextDecided = true
+                this.queue.push({ kind: "text", text: this.replayText })
+                this.replayText = ""
+              }
+            } else this.queue.push({ kind: "text", text: step.text_delta })
           }
           if (usage) this.queue.push({ kind: "usage", ...usage, parent: isParentUsage })
           if (event.event === "result" && event.result) {
             this.terminal = true
+            if (this.replayText && this.replayText.trim() !== this.replayMarker) {
+              this.queue.push({ kind: "text", text: this.replayText })
+              this.replayText = ""
+            }
             if (event.result.status !== "SUCCESS" || event.result.error || event.result.denied_actions?.length) {
               this.abort(classifyAgFailure(event.result.error || "Antigravity denied an action; client-owned tool policy or account permission prevented completion", !!event.result.error))
+            } else if (this.steps.length > 1 && !this.replayTextDecided && this.replayText.trim() === this.replayMarker && this.toolCalls === 0) {
+              this.abort(new AntigravityError("Antigravity returned only a history acknowledgement", 502, "invalid_request_error", undefined, false))
             } else if (this.steps.length > 1 && !this.replayFinalText) {
               this.abort(new AntigravityError("Antigravity returned no final text after loading history", 502, "api_error"))
             } else if (this.pending.size) this.abort(new AntigravityError("Antigravity ended with unresolved client tools", 502, "api_error"))
@@ -558,6 +578,11 @@ export class AntigravityRun {
     if (this.pending.size >= 32) throw new Error("Too many outstanding tools")
     if (this.toolCalls >= this.runtime.maxClientToolCalls) throw new Error(`Antigravity conversation exceeded ${this.runtime.maxClientToolCalls} client tool calls`)
     this.toolCalls++
+    if (this.replayText) {
+      this.queue.push({ kind: "text", text: this.replayText })
+      this.replayText = ""
+    }
+    this.replayTextDecided = true
     const call: AgCall = { type: "tool_use", id: "toolu_agy_" + randomUUID().replaceAll("-", ""), name, input }
     if (batchEntry) batchEntry.id = call.id
     return new Promise((resolve, reject) => {
@@ -593,7 +618,7 @@ export class AntigravityRun {
       this.contract = contractKey(request)
       this.history = request.messages
       this.terminal = false; this.idle = false; this.outputBytes = 0
-      this.steps = []; this.stepIndex = 0
+      this.steps = []; this.stepIndex = 0; this.replayText = ""; this.replayTextDecided = false
       const limit = { bytes: this.runtime.promptBytes, tokens: this.runtime.historyLimits.stepTokens }
       const render = (messages: AgMessage[]) => renderAgPrompt({ ...this.framed(request), messages }, agNativeTools(this.runtime.options), { continuation: true, inlineToolSchemas: this.runtime.options.inlineToolSchemas }) + this.promptSuffix
       const prompt = fitAgStep({ messages: delta, render, protect: latestTypedRequest(delta), limit, observe })?.prompt ?? assertAgStep(render(delta), limit)

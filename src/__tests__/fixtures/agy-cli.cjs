@@ -13,6 +13,7 @@ const emit = value => {
   process.stdout.write(JSON.stringify(value) + '\n')
 }
 const nativePrompts = []
+let replayMarker
 async function main(inputPrompt) {
   if (args[0] === '--version') return console.log(process.env.AGY_FIXTURE_VERSION || '1.5.27')
   if (args[0] === 'models') return console.log('fixture-model\tFixture Model\nfixture-model-high\tFixture High\ngemini-fixture-low\tGemini Low\ngemini-fixture-medium\tGemini Medium\ngemini-fixture-high\tGemini High\nclaude-sonnet-5-5-high\tClaude Sonnet High\nclaude-sonnet-5-5-low\tClaude Sonnet Low')
@@ -26,6 +27,7 @@ async function main(inputPrompt) {
     }
     appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, prompt, agent }) + '\n')
     if (prompt.startsWith('History loading step.')) {
+      replayMarker = prompt.match(/MERIDIAN_REPLAY_[a-f0-9]{32}/)?.[0]
       const mode = process.env.AGY_FIXTURE_CONTEXT_PRIMING
       const runPolicy = () => {
         const res = spawnSync(process.execPath, ['policy.cjs'], {
@@ -80,6 +82,24 @@ async function main(inputPrompt) {
         encoding: 'utf8',
       })
       if (JSON.parse(policy.stdout).decision !== 'allow') throw new Error('Final input did not restore client tool policy')
+      if (process.env.AGY_FIXTURE_CONTEXT_PRIMING === 'final-marker') {
+        if (!replayMarker) return emit({ event: 'result', result: { status: 'ERROR', error: 'Replay marker missing' } })
+        for (const text_delta of ['  ', replayMarker.slice(0, 12), replayMarker.slice(12), '\n']) emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta } })
+        return emit({ event: 'result', result: { status: 'SUCCESS' } })
+      }
+      if (process.env.AGY_FIXTURE_CONTEXT_PRIMING === 'final-prefix') {
+        emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: replayMarker.slice(0, 12) } })
+        return emit({ event: 'result', result: { status: 'SUCCESS' } })
+      }
+      if (process.env.AGY_FIXTURE_CONTEXT_PRIMING === 'final-marker-content') {
+        emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: replayMarker } })
+        emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: ' actual answer' } })
+        return emit({ event: 'result', result: { status: 'SUCCESS' } })
+      }
+      if (process.env.AGY_FIXTURE_CONTEXT_PRIMING === 'final-ack') {
+        emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'ACK' } })
+        return emit({ event: 'result', result: { status: 'SUCCESS' } })
+      }
     }
   }
   if (prompt === '/config' && process.env.AGY_FIXTURE_CONFIG_EXIT) return process.exit(2)
@@ -295,6 +315,7 @@ async function main(inputPrompt) {
   const history = JSON.parse(prompt.split('Client conversation:\n').at(-1))
   const lastContent = history.at(-1).content
   const replayedResults = Array.isArray(lastContent) ? lastContent.filter(b => b.type === 'tool_result') : []
+  if (process.env.AGY_FIXTURE_CONTEXT_PRIMING === 'final-marker-tool' && replayMarker) emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: replayMarker } })
   let answer = replayedResults.length ? replayedResults.map(b => (b.is_error ? 'FAILED:' : '') + b.content).join('|') : 'READY'
   if (!replayedResults.length && tools.length && !prompt.includes("SKIP_TOOLS")) {
     // The live-input-tool case checks a tool response that carries no live usage of its own.

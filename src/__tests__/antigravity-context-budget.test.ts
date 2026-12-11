@@ -28,7 +28,7 @@ const historicalPairs = (count: number, payload: string): AgMessage[] =>
     { role: "assistant", content: [{ type: "tool_use", id: `tool_${i}`, name: "lookup", input: { key: String(i) } }] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: `tool_${i}`, content: payload }] },
   ]).flat()
-const unpack = (prompt: string): AgMessage[] => JSON.parse(prompt.split("Client conversation:\n").at(-1)!)
+const unpack = (prompt: string): AgMessage[] => JSON.parse(prompt.split("Client conversation:\n").at(-1)!.split("\n\n[End of historical data.")[0]!)
 function expectPairs(messages: AgMessage[]) {
   const pending = new Set<string>()
   for (const message of messages) for (const block of blocks(message)) {
@@ -55,6 +55,57 @@ async function fixture(priming?: string, persist = false, inlineToolSchemas = tr
 }
 
 describe("Antigravity context budgeting", () => {
+  it("rejects a split replay marker without exposing it in streaming output", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const { send, steps } = await fixture("final-marker")
+    const response = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("SKIP_TOOLS CURRENT_TAIL")], { stream: true })
+    const body = await response.text()
+    expect(body).toContain("Antigravity returned only a history acknowledgement")
+    expect(body).not.toContain("MERIDIAN_REPLAY_")
+    expect(body).toContain("invalid_request_error")
+    const frames = await steps()
+    const marker = frames[0]!.prompt.match(/MERIDIAN_REPLAY_[a-f0-9]{32}/)![0]
+    for (const frame of frames) expect(JSON.stringify(unpack(frame.prompt))).not.toContain(marker)
+  })
+
+  it("returns a non-retryable invalid request for a sole replay marker", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const { send } = await fixture("final-marker")
+    const response = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("SKIP_TOOLS CURRENT_TAIL")])
+    const body = await response.json() as { error: { type: string; message: string } }
+    expect(response.status).toBe(502)
+    expect(response.headers.get("x-should-retry")).toBe("false")
+    expect(body.error).toEqual({ type: "invalid_request_error", message: "Antigravity returned only a history acknowledgement" })
+  })
+
+  it("preserves an ordinary ACK response after replay", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const { send } = await fixture("final-ack")
+    const response = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("SKIP_TOOLS CURRENT_TAIL")])
+    const body = await response.json() as { content: { type: string; text: string }[] }
+    expect(body.content).toEqual([{ type: "text", text: "ACK" }])
+  })
+
+  for (const mode of ["final-prefix", "final-marker-content"] as const) {
+    it(`preserves real response text for ${mode}`, async () => {
+      process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+      const { send, steps } = await fixture(mode)
+      const response = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("SKIP_TOOLS CURRENT_TAIL")])
+      const body = await response.json() as { content: { text: string }[] }
+      const marker = (await steps())[0]!.prompt.match(/MERIDIAN_REPLAY_[a-f0-9]{32}/)![0]
+      expect(body.content.map(block => block.text).join("")).toBe(mode === "final-prefix" ? marker.slice(0, 12) : marker + " actual answer")
+    })
+  }
+  it("preserves marker text before a real client tool call", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const { send, steps } = await fixture("final-marker-tool")
+    const response = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("CURRENT_TAIL")])
+    const body = await response.json() as { content: { type: string; text?: string; name?: string }[] }
+    const marker = (await steps())[0]!.prompt.match(/MERIDIAN_REPLAY_[a-f0-9]{32}/)![0]
+    expect(body.content.map(block => block.type)).toEqual(["text", "tool_use"])
+    expect(body.content[0]?.text).toBe(marker)
+    expect(body.content[1]?.name).toBe("lookup")
+  })
   it("submits large catalog-backed inputs on cold and warm turns", async () => {
     const { send, steps } = await fixture(undefined, false, false)
     const overrides = { system: "s".repeat(151_000), tools: [{ name: "lookup", input_schema: { type: "object", properties: { key: { type: "string", description: "d".repeat(76_000) } } } }] }
