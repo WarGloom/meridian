@@ -9,7 +9,7 @@ import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child
 import { promisify } from "node:util"
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http"
 import { mkdtemp, mkdir, realpath, rename, writeFile, readFile, rm } from "node:fs/promises"
-import { unlinkSync } from "node:fs"
+import { readFileSync, statSync, unlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
@@ -78,6 +78,7 @@ const envelope = z.object({
 })
 const rpcSchema = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number()]).optional(), method: z.string(), params: z.record(z.string(), z.unknown()).optional() })
 const toolParams = z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) })
+const policyAuditEntry = z.object({ name: z.string().max(200), serverName: z.string().max(200).optional(), toolName: z.string().max(200).optional(), allowed: z.boolean() })
 
 function reply(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value))
@@ -125,6 +126,8 @@ export class AntigravityRun {
   /** agy received a tool-result batch or produced output after the latest reported call. */
   private activitySinceReport = false
   private primingUsage = { input: 0, output: 0, cache: 0 }
+  private loadingAuditOffset = 0
+  private loadingActionFrames: Array<{ stepType: string; toolName: string; state: string }> = []
   private get loadingHistory(): boolean { return this.stepIndex < this.steps.length - 1 }
   private get replayBlocksTools(): boolean { return this.steps.length > 1 && (this.loadingHistory || this.replayInputIndex === undefined) }
   historyUsage(): { input: number; output: number; cache: number } {
@@ -262,6 +265,31 @@ export class AntigravityRun {
     this.replaySeenIndex = Math.max(this.replaySeenIndex, index)
     return true
   }
+  private readLoadingAudit(): z.infer<typeof policyAuditEntry>[] | undefined {
+    if (!this.workspace) return undefined
+    try {
+      const auditPath = join(this.workspace, "policy-audit.jsonl")
+      if (statSync(auditPath).size >= 65536) return undefined
+      return readFileSync(auditPath, "utf8").split("\n").filter(Boolean).map(line => policyAuditEntry.parse(JSON.parse(line)))
+    } catch {
+      return undefined
+    }
+  }
+  private isDeniedLoadingAction(entries: z.infer<typeof policyAuditEntry>[] | undefined, toolName?: string): boolean {
+    if (!entries || entries.some(entry => entry.allowed)) return false
+    const stepEntries = entries.slice(this.loadingAuditOffset)
+    if (toolName === undefined) return stepEntries.length > 0
+    return Boolean(toolName) && stepEntries.some(entry =>
+      !entry.allowed && (
+        entry.name === toolName ||
+        entry.toolName === toolName ||
+        (entry.serverName && entry.toolName && (
+          toolName === `mcp_${entry.serverName}_${entry.toolName}` ||
+          toolName === `mcp__${entry.serverName}__${entry.toolName}`
+        ))
+      )
+    )
+  }
   private beginTurn(): void {
     clearTimeout(this.timer)
     clearTimeout(this.absoluteTimer)
@@ -301,7 +329,7 @@ export class AntigravityRun {
       await writeFile(join(this.workspace, "policy-audit.jsonl"), "", { mode: 0o600 })
       const hookPath = join(this.workspace, "policy.cjs")
       // Permit client MCP dispatch, exact supplied image reads, or schema submission.
-      await writeFile(hookPath, `let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{try{const p=JSON.parse(input);const t=p.toolCall;const a=t?.args;const fs=require('node:fs');const loading=fs.existsSync(${JSON.stringify(join(this.workspace, 'history-loading'))});const allowed=!loading&&((${agNativeAllowed.toString()})(t?.name,a,${JSON.stringify(agNativeTools(this.runtime.options))},${!!this.runtime.options.allowNativeBrowser},${!!this.runtime.options.allowNativeSubagents})||(t?.name==='call_mcp_tool'&&a?.ServerName==='meridian_client'&&${JSON.stringify(tools.map(t => t.name))}.includes(a?.ToolName))||(t?.name==='finish'&&${Boolean(this.request.output_config?.format)})||((t?.name==='view_file'||t?.name==='read_file')&&JSON.parse(fs.readFileSync(${JSON.stringify(join(this.workspace, 'attachment-paths.json'))},'utf8')).includes(t?.name==='read_file'?a?.Path:a?.AbsolutePath)));const audit=${JSON.stringify(join(this.workspace, 'policy-audit.jsonl'))};if(!fs.existsSync(audit)||fs.statSync(audit).size<65536)fs.appendFileSync(audit,JSON.stringify({name:t?.name,allowed,conversationId:p.conversationId})+'\\n',{mode:384});console.log(JSON.stringify({decision:allowed?'allow':'deny',reason:'Meridian restricts tools to client dispatch, supplied attachments, schema submission and operator-enabled native capabilities'}));}catch(e){console.log(JSON.stringify({decision:'deny',reason:'Invalid Meridian hook payload'}));}});`)
+      await writeFile(hookPath, `let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{try{const p=JSON.parse(input);const t=p.toolCall;const a=t?.args;const fs=require('node:fs');const loading=fs.existsSync(${JSON.stringify(join(this.workspace, 'history-loading'))});const allowed=!loading&&((${agNativeAllowed.toString()})(t?.name,a,${JSON.stringify(agNativeTools(this.runtime.options))},${!!this.runtime.options.allowNativeBrowser},${!!this.runtime.options.allowNativeSubagents})||(t?.name==='call_mcp_tool'&&a?.ServerName==='meridian_client'&&${JSON.stringify(tools.map(t => t.name))}.includes(a?.ToolName))||(t?.name==='finish'&&${Boolean(this.request.output_config?.format)})||((t?.name==='view_file'||t?.name==='read_file')&&JSON.parse(fs.readFileSync(${JSON.stringify(join(this.workspace, 'attachment-paths.json'))},'utf8')).includes(t?.name==='read_file'?a?.Path:a?.AbsolutePath)));const audit=${JSON.stringify(join(this.workspace, 'policy-audit.jsonl'))};if(!fs.existsSync(audit)||fs.statSync(audit).size<65536)fs.appendFileSync(audit,JSON.stringify({name:t?.name,...(t?.name==='call_mcp_tool'?{...(typeof a?.ServerName==='string'?{serverName:a.ServerName}:{}),...(typeof a?.ToolName==='string'?{toolName:a.ToolName}:{})}:{}),allowed,conversationId:p.conversationId})+'\\n',{mode:384});console.log(JSON.stringify({decision:allowed?'allow':'deny',reason:loading?'History loading step: tools are disabled; reply ACK only':'Meridian restricts tools to client dispatch, supplied attachments, schema submission and operator-enabled native capabilities'}));}catch(e){console.log(JSON.stringify({decision:'deny',reason:'Invalid Meridian hook payload'}));}});`)
       await writeFile(join(this.workspace, ".agents/hooks.json"), JSON.stringify({ meridian_policy: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: agHookCommand(process.execPath, hookPath), timeout: 5 }] }] } }))
       await writeFile(join(this.workspace, ".agents/mcp_config.json"), JSON.stringify({ mcpServers: {
         meridian_client: { serverUrl: `${this.runtime.mcpUrl}/${this.id}` },
@@ -356,19 +384,62 @@ export class AntigravityRun {
             this.activitySinceReport = false
           }
           if (this.loadingHistory) {
-            if (step?.step_type === "tool" || step?.step_type === "subagent") throw new Error("Antigravity attempted an action while loading history")
+            if (step?.step_type === "tool" || step?.step_type === "subagent") {
+              const auditEntries = this.readLoadingAudit()
+              const toolName = step.tool_name ?? ""
+              const state = step.state ?? "unknown"
+              if (!auditEntries || auditEntries.some(entry => entry.allowed)) {
+                throw new Error(`Antigravity attempted an action while loading history (step_type=${step.step_type}, tool_name=${toolName || "unknown"}, state=${state})`)
+              }
+              if (step.step_type === "subagent" || state === "DONE") {
+                if (!this.isDeniedLoadingAction(auditEntries, toolName)) {
+                  throw new Error(`Antigravity attempted an action while loading history (step_type=${step.step_type}, tool_name=${toolName || "unknown"}, state=${state})`)
+                }
+              } else {
+                this.loadingActionFrames.push({ stepType: step.step_type, toolName, state })
+              }
+              console.warn("[antigravity] Denied action during history loading", {
+                runId: this.id,
+                stepIndex: this.stepIndex,
+                stepType: step.step_type,
+                toolName: step.tool_name,
+                state,
+              })
+            }
             if (usage) {
               this.primingUsage.input += usage.input
               this.primingUsage.output += usage.output
               this.primingUsage.cache += usage.cache
             }
             if (event.event === "result" && event.result) {
-              if (event.result.status !== "SUCCESS" || event.result.error || event.result.denied_actions?.length) {
-                this.abort(classifyAgFailure(event.result.error || "Antigravity history loading failed", !!event.result.error))
+              const auditEntries = this.readLoadingAudit()
+              if (!auditEntries || auditEntries.some(entry => entry.allowed)) {
+                const first = this.loadingActionFrames[0]
+                throw new Error(first
+                  ? `Antigravity attempted an action while loading history (step_type=${first.stepType}, tool_name=${first.toolName || "unknown"}, state=${first.state})`
+                  : "Antigravity attempted an action while loading history")
+              }
+              for (const frame of this.loadingActionFrames) {
+                if (!this.isDeniedLoadingAction(auditEntries, frame.toolName)) {
+                  throw new Error(`Antigravity attempted an action while loading history (step_type=${frame.stepType}, tool_name=${frame.toolName || "unknown"}, state=${frame.state})`)
+                }
+              }
+              const deniedOnly = Boolean(event.result.denied_actions?.length) &&
+                this.replayInputIndex !== undefined &&
+                event.result.status === "SUCCESS" &&
+                !event.result.error &&
+                this.isDeniedLoadingAction(auditEntries)
+              if (event.result.status !== "SUCCESS" || event.result.error || (event.result.denied_actions?.length && !deniedOnly)) {
+                const classified = classifyAgFailure(event.result.error || "Antigravity history loading failed", !!event.result.error)
+                this.abort(classified.status === 502 && classified.type === "api_error"
+                  ? new AntigravityError(classified.message, 502, "invalid_request_error", undefined, false)
+                  : classified)
                 return
               }
               this.stepIndex++
               this.replayInputIndex = undefined
+              this.loadingAuditOffset = auditEntries.length
+              this.loadingActionFrames = []
               this.writeReplayStep()
             }
             return
@@ -406,7 +477,13 @@ export class AntigravityRun {
               this.pendingTimer.unref()
             }
           }
-        } catch (error) { this.abort(error instanceof AgStepBudgetError ? error : new AntigravityError(`Invalid Antigravity stream: ${String(error)}`, 502, "api_error")) }
+        } catch (error) {
+          if (error instanceof AgStepBudgetError || error instanceof AntigravityError) { this.abort(error); return }
+          const message = `Invalid Antigravity stream: ${String(error)}`
+          this.abort(this.loadingHistory
+            ? new AntigravityError(message, 502, "invalid_request_error", undefined, false)
+            : new AntigravityError(message, 502, "api_error"))
+        }
       })
       child.once("error", error => this.abort(new AntigravityError(`Cannot start agy: ${error.message}`, 503, "api_error")))
       child.once("close", (code, signal) => {

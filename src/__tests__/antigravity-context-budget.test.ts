@@ -266,10 +266,53 @@ describe("Antigravity context budgeting", () => {
         expect(reply.content).toEqual([{ type: "text", text: "READY" }])
       } else {
         expect(result.status).toBe(502)
+        expect(result.headers.get("x-should-retry")).toBe("false")
+        const body = await result.json() as { error: { type: string; message: string } }
+        expect(body.error.type).toBe("invalid_request_error")
         expect(await steps()).toHaveLength(1)
       }
     })
   }
+
+  for (const mode of ["denied-tool", "race-denied-tool"] as const) {
+    it(`tolerates a hook-denied tool attempt during history loading (${mode}) when audit proves zero allowed actions`, async () => {
+      process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+      const { send, steps } = await fixture(mode)
+      const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("SKIP_TOOLS CURRENT_TAIL")])
+      expect(result.status).toBe(200)
+      const reply = await result.json() as { content: { type: string; text: string }[] }
+      expect(reply.content).toEqual([{ type: "text", text: "READY" }])
+      expect((await steps()).length).toBeGreaterThan(1)
+    })
+  }
+
+  for (const mode of ["subagent-frame", "audit-allowed"] as const) {
+    it(`fails closed on ${mode} during history loading with non-retryable diagnostic error`, async () => {
+      process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+      const { send, steps } = await fixture(mode)
+      const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("SKIP_TOOLS CURRENT_TAIL")])
+      expect(result.status).toBe(502)
+      expect(result.headers.get("x-should-retry")).toBe("false")
+      const body = await result.json() as { error: { type: string; message: string } }
+      expect(body.error.type).toBe("invalid_request_error")
+      expect(body.error.message).toContain(mode === "subagent-frame" ? "step_type=subagent" : "step_type=tool")
+      expect(body.error.message).toContain(mode === "subagent-frame" ? "tool_name=browser" : "tool_name=lookup")
+      expect(await steps()).toHaveLength(1)
+    })
+  }
+
+  it("emits non-retryable invalid_request_error in committed SSE stream on fatal history-loading action", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    process.env.MERIDIAN_AGY_STREAM_HOLD_MS = "0"
+    const { send } = await fixture("subagent-frame")
+    const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("SKIP_TOOLS CURRENT_TAIL")], { stream: true })
+    expect(result.status).toBe(200)
+    const sse = await result.text()
+    expect(sse).toContain("event: error")
+    expect(sse).toContain(`"type":"invalid_request_error"`)
+    expect(sse).toContain("step_type=subagent")
+    expect(sse).toContain("tool_name=browser")
+  })
 
   it("rejects a dense warm input that fits the byte guard but exceeds the step estimate", async () => {
     const { send, steps } = await fixture()
