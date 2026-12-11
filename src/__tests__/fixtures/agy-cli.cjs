@@ -38,14 +38,37 @@ async function main(inputPrompt) {
     }
     appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, prompt, agent }) + '\n')
     if (prompt.startsWith('History loading step.')) {
-      const result = spawnSync(process.execPath, ['policy.cjs'], {
-        input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'meridian_client', ToolName: 'lookup' } } }),
-        encoding: 'utf8',
-      })
-      if (JSON.parse(result.stdout).decision !== 'deny') throw new Error('History loading allowed a client tool')
       const mode = process.env.AGY_FIXTURE_CONTEXT_PRIMING
+      const runPolicy = () => {
+        const res = spawnSync(process.execPath, ['policy.cjs'], {
+          input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'meridian_client', ToolName: 'lookup' } } }),
+          encoding: 'utf8',
+        })
+        if (JSON.parse(res.stdout).decision !== 'deny') throw new Error('History loading allowed a client tool')
+        return res
+      }
+      const result = mode === 'race-denied-tool' ? undefined : runPolicy()
       if (mode === 'tool-frame') {
-        emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'lookup' } })
+        emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'unaudited_tool', state: 'RUNNING' } })
+      }
+      if (mode === 'denied-tool') {
+        if (!JSON.parse(result.stdout).reason.includes('History loading step: tools are disabled')) {
+          throw new Error('History loading denial reason missing instruction: ' + result.stdout)
+        }
+        emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'lookup', state: 'ERROR' } })
+      }
+      if (mode === 'race-denied-tool') {
+        emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'mcp_meridian_client_lookup', state: 'RUNNING' } })
+        await new Promise(resolve => setTimeout(resolve, 15))
+        runPolicy()
+        emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'mcp_meridian_client_lookup', state: 'ERROR' } })
+      }
+      if (mode === 'subagent-frame') {
+        emit({ event: 'step_update', step_update: { step_type: 'subagent', tool_name: 'browser', state: 'RUNNING' } })
+      }
+      if (mode === 'audit-allowed') {
+        appendFileSync('policy-audit.jsonl', JSON.stringify({ name: 'lookup', allowed: true, conversationId: 'conv-audit' }) + '\n')
+        emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'lookup', state: 'DONE' } })
       }
       if (mode === 'rpc') {
         const config = JSON.parse(readFileSync('.agents/mcp_config.json', 'utf8'))
@@ -60,7 +83,7 @@ async function main(inputPrompt) {
       }
       if (mode !== 'silent') emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'PRIMING_ACK' } })
       emit({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage: { input_tokens: 100, output_tokens: 1, cache_read_tokens: Number(process.env.AGY_FIXTURE_PRIMING_CACHE || 0) } } })
-      return emit({ event: 'result', result: { status: 'SUCCESS' } })
+      return emit({ event: 'result', result: { status: 'SUCCESS', ...(mode === 'denied-tool' || mode === 'race-denied-tool' ? { denied_actions: [{ action: 'mcp' }] } : {}) } })
     }
     if (prompt.startsWith('The earlier input steps')) {
       emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'STALE_ACK', step_index: contextFrameIndex - 1 } })
