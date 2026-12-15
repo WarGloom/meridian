@@ -86,6 +86,7 @@ describe("OpenCode generation detection", () => {
       "2.2.0",
       "2.4.1",
       "2.4.3",
+      "2.5.1",
     ]))
   })
 
