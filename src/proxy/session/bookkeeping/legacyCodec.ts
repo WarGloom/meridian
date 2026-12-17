@@ -112,6 +112,14 @@ export interface DurablePriorityAttempt {
   updatedAt: number
 }
 
+// Use the existing nonnegative safe-integer column without confusing a child's
+// host event time (milliseconds) with a human proof time (seconds).
+export const CHILD_PRIORITY_PROGRESS_BASE = 2 ** 52
+
+export function humanPriorityTurnIssuedAt(stored: number): number {
+  return stored >= CHILD_PRIORITY_PROGRESS_BASE ? 0 : stored
+}
+
 /**
  * A durable attempt row fences its route until a strictly newer trusted human
  * turn supersedes it. Both stores and the router share this one rule.
@@ -121,7 +129,8 @@ export function supersedesPriorityAttempt(
   attempt: DurablePriorityAttempt,
   turn: { readonly issuedAt: number } | undefined,
 ): boolean {
-  const floor = Math.max(lastHumanTurnIssuedAt ?? -1, attempt.blockedTurnIssuedAt ?? -1, attempt.pendingTurnIssuedAt ?? -1)
+  const floor = Math.max(lastHumanTurnIssuedAt === undefined ? -1 : humanPriorityTurnIssuedAt(lastHumanTurnIssuedAt),
+    attempt.blockedTurnIssuedAt ?? -1, attempt.pendingTurnIssuedAt ?? -1)
   return turn !== undefined && turn.issuedAt > floor
 }
 

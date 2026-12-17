@@ -39,6 +39,13 @@ Code: `src/proxy/adapters/`, `src/proxy/transforms/`, `adapter.ts`,
   (`messages`, `tools`, `fileChanges`, `sdkFeatures`), never `server.ts`.
 - Adapter selection does not by itself create reliable session identity; a
   client without a session key gets the generic headerless behavior.
+- OpenCode V2 child pool proof binds the same session ID, agent name, and
+  effective mode used by the adapter for the route key. Checkpoint proof also
+  binds the outbound messages. Neither grants human-turn authority. Pi and
+  OpenCode V1 do not accept child proof.
+- A V2 child's ordinary steps use `<session>#<agent>` regardless of mode.
+  Route scope is not pool authority and does not change the model tier.
+  Attached compaction keeps its existing unscoped key.
 - Known split: `AgentAdapter extends AgentIdentity` but still carries behavior
   methods, while the server also drives behavior through
   `transforms/registry.ts` — the identity/behavior separation is partial.

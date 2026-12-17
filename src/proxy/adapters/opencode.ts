@@ -5,6 +5,7 @@
  * working directory extraction, content normalization, and tool configuration.
  */
 
+import { createHash } from "node:crypto"
 import type { Context } from "hono"
 import type { AgentAdapter, RoutingTurnIdentity } from "../adapter"
 import { type FileChange, extractFileChangesFromBash } from "../fileChanges"
@@ -17,6 +18,7 @@ import { fuzzyMatchAgentName } from "../agentMatch"
 import { resolvePassthrough } from "../../env"
 
 const OPENCODE_INTERNAL_AGENT_NAMES = new Set(["title", "summary"])
+const CHILD_SCOPE_HEADER = "x-meridian-opencode-child"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -150,7 +152,10 @@ export const openCodeAdapter: AgentAdapter = {
     // continuation). A plugin too old to send the name gets today's behavior.
     const agent = c.req.header("x-opencode-agent-name")?.trim()
     const isInternalAgent = agent !== undefined && OPENCODE_INTERNAL_AGENT_NAMES.has(agent.toLowerCase())
-    if (c.req.header("x-opencode-agent-mode") !== "subagent" && !isInternalAgent) return base
+    const mode = c.req.header("x-opencode-agent-mode")
+    const scopedChild = mode === "primary" && c.req.header(CHILD_SCOPE_HEADER) === "1"
+      && c.req.header("x-meridian-source") === undefined && agent?.toLowerCase() !== "compaction"
+    if (mode !== "subagent" && !isInternalAgent && !scopedChild) return base
     return agent ? `${base}#${agent}` : base
   },
 
@@ -165,15 +170,15 @@ export const openCodeAdapter: AgentAdapter = {
    * trust boundary: OpenCode is the default adapter and any HTTP client can
    * copy them.
    */
-  getRoutingTurnIdentity(c: Context): RoutingTurnIdentity | undefined {
+  getRoutingTurnIdentity(c: Context, body?: unknown): RoutingTurnIdentity | undefined {
     // Explicit pins never participate in priority failback. Check presence,
     // not truthiness, so an empty malformed pin also fails closed.
     if (c.req.header("x-meridian-profile") !== undefined) return undefined
     const sessionId = c.req.header("x-opencode-session")
     const agentId = c.req.header("x-opencode-agent-name")
-    if (!sessionId || !agentId || c.req.header("x-opencode-agent-mode") !== "primary") {
-      return undefined
-    }
+    if (!sessionId || !agentId) return undefined
+    const mode = c.req.header("x-opencode-agent-mode")
+    if (mode !== "primary" && mode !== "subagent") return undefined
     const attestation = verifyPriorityAttestation(c.req.header(PRIORITY_ATTESTATION_HEADER))
     if (
       !attestation
@@ -183,13 +188,27 @@ export const openCodeAdapter: AgentAdapter = {
     ) {
       return undefined
     }
-    return {
-      kind: "human",
+    if (attestation.childMode === undefined) {
+      if (mode !== "primary" || c.req.header(CHILD_SCOPE_HEADER) !== undefined) return undefined
+    } else if (mode !== attestation.childMode || OPENCODE_INTERNAL_AGENT_NAMES.has(agentId.toLowerCase())
+      || (mode === "primary" && c.req.header(CHILD_SCOPE_HEADER) !== "1")
+      || agentId.toLowerCase() === "compaction" || c.req.header("x-meridian-source") !== undefined) {
+      return undefined
+    }
+    if (attestation.checkpoint !== undefined) {
+      if (!isRecord(body) || !Array.isArray(body.messages)
+        || createHash("sha256").update(JSON.stringify(body.messages)).digest("base64url") !== attestation.checkpoint) return undefined
+    }
+    const identity = {
       turnId: attestation.turnId,
       issuedAt: attestation.issuedAt,
       generation: attestation.generation === "oc1"
         ? "opencode-v1"
         : attestation.generation === "oc2b18314" ? "opencode-v2-beta-18314" : "opencode-v2-2.0.16",
+    } as const
+    return attestation.childMode === undefined ? { ...identity, kind: "human" } : {
+      ...identity, kind: "child", progressAt: attestation.progressAt ?? attestation.issuedAt * 1000,
+      checkpoint: attestation.checkpoint !== undefined,
     }
   },
 

@@ -114,6 +114,18 @@ generations); `plugin.pi` (`"configured"`/`"not-configured"`) beside
 `plugin.opencode` in `/health`; and `MERIDIAN_SOURCE` in a child Pi process's
 environment, which the extension sends as `x-meridian-source`.
 
+OpenCode V2 can attach child pool proof to `x-meridian-opencode-turn`. The
+existing V2 generations carry a signed `c` field for the effective agent
+mode. The adapter checks it against `x-opencode-agent-mode`. The V2 plugin
+sends `x-meridian-opencode-child: 1` on ordinary child steps so modes that
+use the primary tier also get an agent-scoped route. That header alone does
+not authorize pool admission. A token with `c` never authorizes human-turn
+failback or supersedes an attempt fence. The optional signed `p` field carries
+the child's host record time in milliseconds. A checkpoint also carries `k`,
+the base64url SHA-256 of the JSON-serialized outbound message array. The proxy
+verifies that array before it accepts checkpoint proof. Human-turn and Pi
+payloads are unchanged.
+
 Antigravity additionally accepts `statePath`, `plugins` and `pluginPaths` under its
 backend options. These are provider-specific and do not change Claude plugin
 contracts. Persistence is opt-in and bounded; background jobs are not restart

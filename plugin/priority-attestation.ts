@@ -1,5 +1,5 @@
 /**
- * Client-side signer for Meridian priority failback attestations.
+ * Client-side signer for Meridian priority routing attestations.
  *
  * This file lives under plugin/ because the OpenCode V1 plugin and the Pi
  * extension are shipped as TypeScript. The V2 build bundles it into
@@ -19,6 +19,7 @@ export const PRIORITY_ATTESTATION_KEY_FILE = "opencode-turn.key"
 const TOKEN_PREFIX = "v1"
 const MAC_DOMAIN = "meridian.opencode.turn.v1\0"
 const TURN_DOMAIN = "meridian.opencode.human.v1\0"
+const CHILD_TURN_DOMAIN = "meridian.opencode.child.v1\0"
 const MAX_HEADER_BYTES = 768
 const MAX_PAYLOAD_BYTES = 384
 const TURN_DIGEST_PATTERN = /^[A-Za-z0-9_-]{43}$/
@@ -26,14 +27,20 @@ const SAFE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/
 export type OpenCodeAttestationGeneration = "oc1" | "oc2b18314" | "oc2v2016"
 export type AttestationGeneration = OpenCodeAttestationGeneration | "pi1"
 
-export interface PriorityAttestationSignInput {
-  readonly generation: AttestationGeneration
+export type PriorityAttestationSignInput = {
   readonly sessionId: string
   readonly agentId: string
-  readonly humanMessageId: string
-  /** Immutable OpenCode user-message creation time, in whole Unix seconds. */
   readonly issuedAt: number
-}
+} & (
+  | { readonly generation: AttestationGeneration; readonly humanMessageId: string; readonly childMode?: undefined }
+  | {
+      readonly generation: Exclude<OpenCodeAttestationGeneration, "oc1">
+      readonly childMessageId: string
+      readonly childMode: "primary" | "subagent"
+      readonly progressAt?: number
+      readonly checkpoint?: string
+    }
+)
 
 /**
  * Meridian's own configuration directory, as the plugin sees it.
@@ -88,16 +95,24 @@ export function computePriorityTurnDigest(input: {
   readonly sessionId: string
   readonly humanMessageId: string
 }): string | undefined {
-  if (!SAFE_ID_PATTERN.test(input.sessionId) || !SAFE_ID_PATTERN.test(input.humanMessageId)) {
+  return turnDigest(input, input.humanMessageId, TURN_DOMAIN)
+}
+
+function turnDigest(
+  input: { readonly generation: AttestationGeneration; readonly sessionId: string },
+  messageId: string,
+  domain: string,
+): string | undefined {
+  if (!SAFE_ID_PATTERN.test(input.sessionId) || !SAFE_ID_PATTERN.test(messageId)) {
     return undefined
   }
   return createHash("sha256")
-    .update(TURN_DOMAIN)
+    .update(domain)
     .update(input.generation)
     .update("\0")
     .update(input.sessionId)
     .update("\0")
-    .update(input.humanMessageId)
+    .update(messageId)
     .digest("base64url")
 }
 
@@ -109,10 +124,17 @@ export function createPriorityAttestation(
 ): string | undefined {
   if (key.length !== 32) return undefined
   if (!SAFE_ID_PATTERN.test(input.sessionId) || !isSafeAgentId(input.agentId)) return undefined
-  const turnDigest = computePriorityTurnDigest(input)
-  if (!turnDigest || !TURN_DIGEST_PATTERN.test(turnDigest)) return undefined
+  const digest = input.childMode === undefined
+    ? computePriorityTurnDigest(input)
+    : turnDigest(input, input.childMessageId, CHILD_TURN_DOMAIN)
+  if (!digest || !TURN_DIGEST_PATTERN.test(digest)) return undefined
   const issuedAt = input.issuedAt
   if (!Number.isSafeInteger(issuedAt) || issuedAt < 0) return undefined
+  const progressAt = input.childMode === undefined ? undefined : input.progressAt
+  const checkpoint = input.childMode === undefined ? undefined : input.checkpoint
+  if (progressAt !== undefined && (!Number.isSafeInteger(progressAt) || progressAt <= 0
+    || Math.floor(progressAt / 1000) > issuedAt)) return undefined
+  if (checkpoint !== undefined && (progressAt === undefined || !TURN_DIGEST_PATTERN.test(checkpoint))) return undefined
 
   // Fixed insertion order is part of the wire contract. The proxy reconstructs
   // this exact JSON and rejects non-canonical or extensible payloads.
@@ -121,8 +143,11 @@ export function createPriorityAttestation(
     g: input.generation,
     s: input.sessionId,
     a: input.agentId,
-    t: turnDigest,
+    t: digest,
     iat: issuedAt,
+    ...(input.childMode === undefined ? {} : { c: input.childMode }),
+    ...(progressAt === undefined ? {} : { p: progressAt }),
+    ...(checkpoint === undefined ? {} : { k: checkpoint }),
   })
   if (Buffer.byteLength(payload) > MAX_PAYLOAD_BYTES) return undefined
   const encodedPayload = Buffer.from(payload).toString("base64url")

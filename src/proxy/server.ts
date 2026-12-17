@@ -194,7 +194,7 @@ import {
 } from "./auth"
 import { setCookie, deleteCookie } from "hono/cookie"
 import { detectAdapter } from "./adapters/detect"
-import { rootSessionIdOf } from "./adapter"
+import { rootSessionIdOf, type RoutingTurnIdentity } from "./adapter"
 import { buildQueryOptions, isCliThinkingDisplay, promptCachingDisabled, passthroughThinking, resolveQueryConfigDir, singleTurnCapLiftRaisesBudget, type QueryContext } from "./query"
 import { resolveTranscriptRetention } from "./transcriptRetention"
 import {
@@ -301,7 +301,7 @@ import {
   type TokenUsage,
 } from "./session/lineage"
 import { getConversationFingerprint, getPriorityAssignmentKey } from "./session/fingerprint"
-import { isAgyAssignmentKey, supersedesPriorityAttempt } from "./session/bookkeeping/legacyCodec"
+import { CHILD_PRIORITY_PROGRESS_BASE, humanPriorityTurnIssuedAt, isAgyAssignmentKey, supersedesPriorityAttempt } from "./session/bookkeeping/legacyCodec"
 // Re-export for backwards compatibility (existing tests import from here)
 
 import {
@@ -485,11 +485,7 @@ interface RequestMeta {
   /** Durable revisions observed before cross-process turn acquisition. */
   sharedSessionRevisionsAtArrival?: Record<string, string | null>
   /** Verified before queueing so attestation freshness cannot expire while waiting. */
-  routingTurnIdentity?: {
-    readonly kind: "human"
-    readonly turnId: string
-    readonly issuedAt: number
-  }
+  routingTurnIdentity?: RoutingTurnIdentity
   /** Keep a held request's tree/lease and execution under one adapter identity. */
   admissionAdapter?: ReturnType<typeof detectAdapter>
   /** Permanently retain the session lease when mandatory durable cleanup fails. */
@@ -920,7 +916,7 @@ type PriorityDispatchOptions = {
     readonly turnId: string
     readonly issuedAt: number
   }
-  /** Independently verified current request turn, never stored retention metadata. */
+  /** Independently verified current human turn, never stored retention metadata. */
   readonly claimTurn?: {
     readonly turnId: string
     readonly issuedAt: number
@@ -934,6 +930,7 @@ type PriorityDispatchOptions = {
   /** The verified settled blocker this retain-only dispatch runs under (see claimPriorityAttempt). */
   readonly retainGenerationId?: string
 }
+
 
 /** The retained account first while it is healthy, then the remaining pool in its order. */
 function retainedFirst(retained: string, healthy: boolean, pool: readonly string[]): string[] {
@@ -3332,6 +3329,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (agyResults && (!isPoolRouting(routingMode) || options.forcedProfileId || pin !== undefined || !adapterSessionId
           || resultIds.some(id => !id.startsWith("toolu_agy_")))) return agyConflict()
         const routeKey = adapterSessionId && !options.forcedProfileId ? adapter.name + ":" + adapterSessionId : undefined
+        const requestTurn = requestMeta.routingTurnIdentity
+        const trustedTurn = requestTurn?.kind === "human" ? requestTurn : undefined
+        const childTurn = requestTurn?.kind === "child" && routeKey && requestMeta.sessionTurnLeaseId === adapterSessionId
+          ? requestTurn : undefined
         // This request holds the session's turn leases, so no other turn of it
         // runs anywhere: an owner token left on the route is from a process that
         // died mid-attempt. Settle it as a blocker instead of answering a
@@ -3354,7 +3355,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const combinedAgy = routeKey && combinedOwner ? decodeAgyPriorityAssignment(routeKey, combinedOwner) : undefined
         if (combinedRoute?.status === "error") return c.json({ type: "error", error: { type: "overloaded_error", message: "Durable priority routing state is unavailable" } }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
         const agyAttemptFenced = (owner: { lastHumanTurnIssuedAt: number }, route: typeof combinedRoute) => !!route?.attempt
-          && !supersedesPriorityAttempt(owner.lastHumanTurnIssuedAt, route.attempt, requestMeta.routingTurnIdentity)
+          && !supersedesPriorityAttempt(owner.lastHumanTurnIssuedAt, route.attempt, trustedTurn)
         if (combinedAgy && combinedOwner && agyAttemptFenced(combinedOwner, combinedRoute)) return agyConflict()
         if (isPoolRouting(routingMode) && !options.forcedProfileId && !pin) {
           const effectivePool = getEffectiveProfiles(finalConfig.profiles)
@@ -3380,9 +3381,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               })()
             let replayStandaloneAgy = completeAgyBatch && !storedAgy && routeResult !== undefined && !routeResult.attempt
             if ((storedAgy && stored && agyAttemptFenced(stored, routeResult)) || (agyResults && !replayStandaloneAgy && (!storedAgy || !antigravity))) return agyConflict()
-            const routeTurn = requestMeta.routingTurnIdentity
+            const storedTime = stored?.lastHumanTurnIssuedAt ?? 0
+            const childPoolTurn = childTurn && humanPriorityTurnIssuedAt(storedTime) === 0
+              && (!childTurn.checkpoint || storedAgy !== undefined) ? childTurn : undefined
+            const childPublication = childPoolTurn && !trustedTurn && tailResultIds.length === 0
+              && childPoolTurn.turnId !== stored?.lastHumanTurnDigest
+              ? { turnId: childPoolTurn.turnId, issuedAt: CHILD_PRIORITY_PROGRESS_BASE + childPoolTurn.progressAt } : undefined
+            if (childPublication && childPublication.issuedAt <= storedTime) {
+              return c.json({ type: "error", error: { type: "invalid_request_error", message: "This child prompt is older than the current priority turn" } },
+                409, { "x-should-retry": "false" })
+            }
+            const checkpoint = childPoolTurn?.checkpoint === true && tailResultIds.length === 0
+            const routeTurn = trustedTurn ?? childPoolTurn
             const replayOnly = storedAgy !== undefined && !agyResults && (!routeTurn || routeTurn.turnId === stored?.lastHumanTurnDigest)
-            let agyRequired = (agyResults && !replayStandaloneAgy) || replayOnly
+            let agyRequired = (agyResults && !replayStandaloneAgy) || replayOnly || checkpoint
             const adapterBase = adapter.baseName ?? adapter.name
             const effort = readClientEffort({ header: adapterBase === "polytoken" ? undefined : c.req.header("x-opencode-effort"),
               body, currentSystemOverride: true })
@@ -3393,6 +3405,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   retainedSlug: agyRequired ? storedAgy : undefined, requireToolWitness: agyResults, replayOnly,
                   forceFresh: !storedAgy })
               : undefined
+            if (checkpoint && agy?.slug !== storedAgy) return agyConflict()
             if (agyRequired && !agy) {
               // The owner cannot take this request, for example after the client
               // switched to a model agy does not serve. A complete batch is
@@ -3440,7 +3453,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             )
             const preferred = order[0]
             if (preferred !== undefined) {
-              const trustedTurn = requestMeta.routingTurnIdentity
               let promotionTurn = trustedTurn
               let publicationTurn: PriorityDispatchOptions["publicationTurn"]
               const failbackPolicy = getPriorityFailbackPolicy(
@@ -3464,13 +3476,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     turnId: routeResult.assignment.lastHumanTurnDigest,
                     issuedAt: routeResult.assignment.lastHumanTurnIssuedAt,
                   }
+                  if (childPublication && (!agyRequired || checkpoint)) publicationTurn = childPublication
                   if (trustedTurn) {
+                    const humanHighWater = humanPriorityTurnIssuedAt(routeResult.assignment.lastHumanTurnIssuedAt)
                     const sameHumanTurn = trustedTurn.turnId === routeResult.assignment.lastHumanTurnDigest
-                    const strictlyNewer = trustedTurn.issuedAt > routeResult.assignment.lastHumanTurnIssuedAt
+                    const strictlyNewer = trustedTurn.issuedAt > humanHighWater
                     if (sameHumanTurn) {
                       publicationTurn = {
                         turnId: trustedTurn.turnId,
-                        issuedAt: Math.max(trustedTurn.issuedAt, routeResult.assignment.lastHumanTurnIssuedAt),
+                        issuedAt: Math.max(trustedTurn.issuedAt, humanHighWater),
                       }
                     } else if (strictlyNewer) {
                       publicationTurn = trustedTurn
@@ -3482,7 +3496,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       claudeLog("priority.attestation_replay_withheld", {
                         routeKey,
                         issuedAt: trustedTurn.issuedAt,
-                        highWater: routeResult.assignment.lastHumanTurnIssuedAt,
+                        highWater: humanHighWater,
                       })
                     }
                   }
@@ -3572,6 +3586,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       })
                     }
                   }
+                  if (agy && childPublication) {
+                    durableRoute = { routeKey, expectedGeneration: routeResult.generation }
+                    publicationTurn = childPublication
+                  }
                 }
               } else if (sessionKey) {
                 assignment = priorityAssignments.get(sessionKey)
@@ -3595,7 +3613,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 && order.includes(assignedProfile)
                 && !benched(assignedProfile)
                 && !extraUsage.lastResort.has(assignedProfile)
-              const retainOnlyProfile = durableRoute && !promotionTurn
+              const retainOnlyProfile = durableRoute && routeResult?.status === "found" && !promotionTurn
                 ? assignedProfile
                 : undefined
               // Work without promotion authority stays on its route's account
