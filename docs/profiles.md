@@ -354,6 +354,14 @@ The candidate uses the current agy login and only exact model variants that
 the account lists. It is not a Claude profile and does not appear in the
 Claude credential or usage totals. See [Antigravity](antigravity.md#claude-priority-pool).
 
+The Meridian OpenCode V2 plugin also enables compatible delegated child
+sessions to use this order on their own routes. A child keeps a healthy
+assigned account. Its work does not trigger human-turn failback.
+After automatic compaction, a verified child checkpoint can continue on its
+existing agy model and effort. A delayed older prompt cannot start inference.
+Resolve outstanding tool rounds before switching from an older V2 plugin:
+the new plugin separates ordinary child steps from attached compaction.
+
 ### Profile commands
 
 | Command | Description |

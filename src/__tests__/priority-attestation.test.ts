@@ -190,6 +190,35 @@ describe("OpenCode adapter trusted turn identity", () => {
     })
   })
 
+  test("does not accept child pool proof on another session, agent, mode, or unscoped or pinned route", async () => {
+    const token = createPriorityAttestation({
+      generation: "oc2v2016",
+      sessionId: "ses_child",
+      agentId: "reviewer",
+      childMessageId: "msg_delegated",
+      childMode: "primary",
+      issuedAt: Math.floor(Date.now() / 1000),
+    }, KEY)
+    if (!token) throw new Error("Expected a signed child attestation")
+    const base = {
+      "x-opencode-session": "ses_child",
+      "x-opencode-agent-name": "reviewer",
+      "x-opencode-agent-mode": "primary",
+      "x-meridian-opencode-child": "1",
+      [PRIORITY_ATTESTATION_HEADER]: token,
+    }
+    for (const changed of [
+      { "x-opencode-session": "ses_parent" },
+      { "x-opencode-agent-name": "another-reviewer" },
+      { "x-opencode-agent-mode": "subagent" },
+      { "x-meridian-opencode-child": undefined },
+      { "x-meridian-source": "fork-compaction" },
+      { "x-meridian-profile": "work" },
+    ]) {
+      expect(await identityFromHeaders({ ...base, ...changed })).toBeUndefined()
+    }
+  })
+
   test("rejects keyless, affinity-only, mismatched, subagent, malformed, and pinned requests", async () => {
     const token = createPriorityAttestation({
       generation: "oc1",
@@ -210,6 +239,7 @@ describe("OpenCode adapter trusted turn identity", () => {
       { ...base, "x-opencode-session": "ses_other" },
       { ...base, "x-opencode-agent-name": "plan" },
       { ...base, "x-opencode-agent-mode": "subagent" },
+      { ...base, "x-meridian-opencode-child": "1" },
       { ...base, [PRIORITY_ATTESTATION_HEADER]: "malformed" },
       { ...base, "x-meridian-profile": "work" },
       { ...base, "x-meridian-profile": "" },

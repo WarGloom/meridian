@@ -1,9 +1,9 @@
 /**
- * Verify and provision priority-failback attestations.
+ * Verify and provision priority routing attestations.
  *
  * The OpenCode plugin and the Pi extension sign a bounded positive assertion at
- * their final outbound hook. Meridian verifies it before treating a request as
- * a new human turn. Each adapter accepts only its own client's generations.
+ * their final outbound hook. Each adapter accepts only its own client's
+ * generations and the routing authorities that generation can attest.
  * Missing or invalid attestations fail closed to normal profile affinity.
  */
 
@@ -34,6 +34,9 @@ export interface VerifiedPriorityAttestation {
   readonly agentId: string
   readonly turnId: string
   readonly issuedAt: number
+  readonly childMode?: "primary" | "subagent"
+  readonly progressAt?: number
+  readonly checkpoint?: string
 }
 
 export class InvalidPriorityAttestationKeyError extends Error {
@@ -147,13 +150,20 @@ function parseCanonicalPayload(raw: string): VerifiedPriorityAttestation | undef
     return undefined
   }
   if (!isRecord(value)) return undefined
-  if (Object.keys(value).join(",") !== "v,g,s,a,t,iat") return undefined
+  const childMode = value.c
+  if (childMode !== undefined && childMode !== "primary" && childMode !== "subagent") return undefined
   if (value.v !== 1) return undefined
   if (value.g !== "oc1" && value.g !== "oc2b18314" && value.g !== "oc2v2016" && value.g !== "pi1") return undefined
+  if (childMode !== undefined && value.g !== "oc2b18314" && value.g !== "oc2v2016") return undefined
   if (typeof value.s !== "string" || !SAFE_ID_PATTERN.test(value.s)) return undefined
   if (typeof value.a !== "string" || !isSafeAgentId(value.a)) return undefined
   if (typeof value.t !== "string" || !TURN_DIGEST_PATTERN.test(value.t)) return undefined
   if (typeof value.iat !== "number" || !Number.isSafeInteger(value.iat) || value.iat < 0) return undefined
+  const progressAt = value.p
+  if (progressAt !== undefined && (childMode === undefined || typeof progressAt !== "number" || !Number.isSafeInteger(progressAt)
+    || progressAt <= 0 || Math.floor(progressAt / 1000) > value.iat)) return undefined
+  const checkpoint = value.k
+  if (checkpoint !== undefined && (progressAt === undefined || typeof checkpoint !== "string" || !TURN_DIGEST_PATTERN.test(checkpoint))) return undefined
 
   const canonical = JSON.stringify({
     v: 1,
@@ -162,6 +172,9 @@ function parseCanonicalPayload(raw: string): VerifiedPriorityAttestation | undef
     a: value.a,
     t: value.t,
     iat: value.iat,
+    ...(childMode === undefined ? {} : { c: childMode }),
+    ...(progressAt === undefined ? {} : { p: progressAt }),
+    ...(checkpoint === undefined ? {} : { k: checkpoint }),
   })
   if (canonical !== raw) return undefined
   return {
@@ -170,6 +183,9 @@ function parseCanonicalPayload(raw: string): VerifiedPriorityAttestation | undef
     agentId: value.a,
     turnId: value.t,
     issuedAt: value.iat,
+    ...(childMode === undefined ? {} : { childMode }),
+    ...(progressAt === undefined ? {} : { progressAt }),
+    ...(checkpoint === undefined ? {} : { checkpoint }),
   }
 }
 

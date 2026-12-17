@@ -9,13 +9,15 @@ import type { Context } from "hono"
 import type { SettingSource } from "@anthropic-ai/claude-agent-sdk"
 
 export type RoutingTurnIdentity = Readonly<{
-  readonly kind: "human"
-  /** Fixed-width, session-bound digest of the host's genuine human message ID. */
+  /** Fixed-width, session-bound digest of the host prompt ID. */
   readonly turnId: string
-  /** Signed wall-clock issue time used as a durable anti-replay high-water mark. */
+  /** Signed proof time, in seconds. Only human proof can supersede an attempt. */
   readonly issuedAt: number
   readonly generation: "opencode-v1" | "opencode-v2-beta-18314" | "opencode-v2-2.0.16" | "pi-1"
-}>
+}> & (
+  | { readonly kind: "human" }
+  | { readonly kind: "child"; readonly progressAt: number; readonly checkpoint: boolean }
+)
 
 /**
  * Core identity of an agent — detection, session tracking, CWD extraction.
@@ -125,11 +127,10 @@ export interface AgentIdentity {
   readonly forksAuxiliaryRequests?: boolean
 
   /**
-   * Optional trusted identity for a visible human turn.
+   * Optional trusted identity for a visible human turn or a delegated turn.
    *
-   * This is deliberately a positive, normalized assertion. Callers must treat
-   * undefined as ineligible for user-turn routing changes. An adapter must not
-   * return raw client-declared kind/ID headers without authenticating them.
+   * Only human identity authorizes human-turn routing changes. Adapters must
+   * authenticate client-declared kinds and IDs before they return an identity.
    */
   getRoutingTurnIdentity?(c: Context, body?: unknown): RoutingTurnIdentity | undefined
 

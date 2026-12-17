@@ -24,8 +24,8 @@ Own the operator's **Claude accounts** and decide which one serves a request:
   follow-another-instance mode (`followActive.ts`, with its usage figures in
   `followUsage.ts`);
 - per-profile rate-limit and exhaustion tracking (`rateLimitStore.ts`,
-  `limitDetection.ts`) and human-turn attestation verification for priority
-  failback (`priorityAttestation.ts`).
+  `limitDetection.ts`) and priority routing attestation verification
+  (`priorityAttestation.ts`).
 
 ## Boundary
 
@@ -56,6 +56,21 @@ ones. Else it precedes the next named Claude account. A real account with the
 same ID prevents enrollment. Manual Claude active priority and pins stay
 unchanged. Attested keyed requests can use agy after exact catalog and request
 compatibility checks. No agy attempt substitutes another model or tier.
+
+A visible OpenCode V2 child can enter the pool on its own leased route,
+regardless of agent mode. Child proof does not promote a healthy assignment,
+repair a missing mapping, or clear a blocker. Publish the current child
+prompt digest and ordered host record time, including when Claude refuses
+before output and agy answers. The existing timestamp field uses a separate
+numeric range for child times, which do not count as human-turn timestamps.
+A different proof at or below the recorded child time cannot start inference.
+A repeat on an agy route remains cache-only unless it carries the owner's
+client-tool results. Existing affinity and pre-output failover rules apply.
+
+A verified newer automatic textual checkpoint without trailing tool results
+can advance only the existing agy assignment on its exact model and effort.
+It cannot enroll a route or fail over to a different owner. A repeat is
+cache-only. The compaction request itself keeps its existing routing.
 
 Both stores use the existing attempt claim and priority assignment fields.
 An agy assignment uses a reserved, route-specific key which has no Claude

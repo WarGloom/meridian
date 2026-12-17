@@ -10,6 +10,7 @@
  */
 import { describe, it, expect, mock, spyOn, beforeEach, afterEach } from "bun:test"
 import { createAdaptorServer } from "@hono/node-server"
+import { createHash } from "node:crypto"
 import type { AddressInfo } from "node:net"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -29,6 +30,7 @@ import type { PriorityFailbackPolicy } from "../proxy/routing"
 import type { DurablePriorityAssignment } from "../proxy/sessionStore"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { AgPoolFailure } from "../proxy/backends/antigravityProtocol"
+import { humanPriorityTurnIssuedAt } from "../proxy/session/bookkeeping/legacyCodec"
 
 type CapturedSdkCall = {
   readonly dir: string
@@ -293,6 +295,7 @@ const { rateLimitStore } = await import("../proxy/rateLimitStore")
 const { loadSettings, saveSettings } = await import("../settings")
 const { rememberOrganization } = await import("../proxy/organizationName")
 const {
+  decodeAgyPriorityAssignment,
   evictSharedSession,
   lookupPriorityAssignmentResult,
   lookupSharedSessionResult,
@@ -333,6 +336,26 @@ function trustedOpenCodeTurnHeaders(
     "x-opencode-request": humanMessageId,
     "x-opencode-agent-name": "build",
     "x-opencode-agent-mode": "primary",
+    "x-meridian-opencode-turn": token,
+  }
+}
+
+function trustedV2ChildHeaders(sessionId: string, childMessageId: string, options: {
+  readonly issuedAt?: number; readonly childMode?: "primary" | "subagent"
+  readonly progressAt?: number; readonly checkpoint?: string
+} = {}): Record<string, string> {
+  const agentId = "reviewer"
+  const { issuedAt = Math.floor(Date.now() / 1000), childMode = "subagent" } = options
+  const token = createPriorityAttestation({
+    generation: "oc2v2016", sessionId, agentId, childMessageId, issuedAt, childMode,
+    progressAt: options.progressAt, checkpoint: options.checkpoint,
+  }, PRIORITY_ATTESTATION_TEST_KEY)
+  if (!token) throw new Error("failed to create test child priority attestation")
+  return {
+    "x-opencode-session": sessionId,
+    "x-opencode-agent-name": agentId,
+    "x-opencode-agent-mode": childMode,
+    "x-meridian-opencode-child": "1",
     "x-meridian-opencode-turn": token,
   }
 }
@@ -684,6 +707,212 @@ describe("priority routing", () => {
       capturedReplayPrompt = undefined
       await server.closeBackend?.()
     }
+  })
+
+  it("serves a V2 all-mode child's exact Sonnet effort and isolates attached compaction from its tool round", async () => {
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const directory = mkdtempSync(join(tmpdir(), "meridian-agy-child-tools-"))
+    const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)), statePath: join(directory, "agy.sqlite"), allowToolBridge: true } })
+    try {
+      const session = "ses_agy_child"
+      const route = session + "#reviewer"
+      const headers = trustedV2ChildHeaders(session, "msg_delegate", { childMode: "primary" })
+      const model = "claude-sonnet-5-5"
+      const tools = [
+        { name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } },
+        { name: "execute", input_schema: { type: "object", properties: { code: { type: "string" } }, required: ["code"] } },
+      ]
+      const opening = { role: "user", content: [{ type: "text", text: "Read the requested data" }] } as const
+      const first = await postMessages(server.app, { headers, model, effort: "high", thinking: { type: "adaptive" }, tools, stream: false, content: [opening] })
+      const rawReply: unknown = await first.json()
+      expect(first.status, JSON.stringify(rawReply)).toBe(200)
+      const reply = z.object({ model: z.string(), stop_reason: z.string(), content: z.array(z.object({
+        type: z.literal("tool_use"), id: z.string(), name: z.string(), input: z.record(z.string(), z.unknown()),
+      })) }).parse(rawReply)
+      expect(reply).toMatchObject({ model, stop_reason: "tool_use", content: [{ type: "tool_use", name: "lookup" }] })
+      const [call] = reply.content
+      if (!call) throw new Error("Expected a child tool call")
+      const assignment = durableRoute(route)
+      expect(decodeAgyPriorityAssignment("opencode:" + route, assignment)).toBe("claude-sonnet-5-5-high")
+      expect(humanPriorityTurnIssuedAt(assignment.lastHumanTurnIssuedAt)).toBe(0)
+      expect(lookupPriorityAssignmentResult("opencode:" + session).status).toBe("missing")
+
+      const { "x-meridian-opencode-turn": _token, ...unsigned } = headers
+      const compaction = await postMessages(server.app, { headers: { ...unsigned, "x-meridian-source": "fork-compaction" }, model,
+        effort: "high", stream: false, content: "Summarize the child conversation" })
+      expect(compaction.status, await compaction.text()).toBe(200)
+
+      const result = await postMessages(server.app, { headers: unsigned, model, effort: "high", thinking: { type: "adaptive" }, tools, stream: true,
+        content: [opening, { role: "assistant", content: reply.content },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "child result from OpenCode" }] }] })
+      const stream = await result.text()
+      expect(result.status, stream).toBe(200)
+      expect(stream).toContain("child result from OpenCode")
+      expect(stream).toContain("event: message_stop")
+      expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work"])
+    } finally {
+      await server.closeBackend?.()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("falls back to Claude before exposure and does not promote a subsequent child prompt", async () => {
+    process.env.MERIDIAN_PRIORITY_FAILBACK = "next-user-turn"
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const open = () => createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)) } })
+      const session = "ses_child_quota"
+    const model = "claude-sonnet-5-5"
+    let server = open()
+    try {
+      const issuedAt = Math.floor(Date.now() / 1000)
+      const first = await postMessages(server.app, { headers: trustedV2ChildHeaders(session, "msg_first", { issuedAt }), model, stream: false, content: "RATE_LIMIT" })
+      const rawReply: unknown = await first.json()
+      expect(first.status, JSON.stringify(rawReply)).toBe(200)
+      const reply = z.object({ content: z.array(z.object({ type: z.literal("text"), text: z.string() })) }).parse(rawReply)
+      expect(reply.content).toEqual([{ type: "text", text: "ok from /tmp/meridian-test-prof-work" }])
+      expect(durableRoute(session + "#reviewer").profileId).toBe("work")
+
+      await server.closeBackend?.()
+      server = open()
+      const next = await postMessages(server.app, { headers: trustedV2ChildHeaders(session, "msg_next", { issuedAt: issuedAt + 1 }), model, stream: false,
+        content: [{ role: "user", content: "RATE_LIMIT" }, { role: "assistant", content: reply.content }, { role: "user", content: "Continue reviewing" }] })
+      expect(next.status, await next.text()).toBe(200)
+      expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work", "/tmp/meridian-test-prof-work"])
+      expect(durableRoute(session + "#reviewer").profileId).toBe("work")
+    } finally { await server.closeBackend?.() }
+  })
+
+  it("does not rerun an Opus child prompt that fell through from its assigned Claude account to agy", async () => {
+    process.env.MERIDIAN_PROFILE_ORDER = "work,agy-account,personal"
+    const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)) } })
+    try {
+      const session = "ses_child_claude_to_agy"
+      const route = session + "#reviewer"
+      const model = "claude-opus-5-5"
+      const opening = "Review the first change"
+      const issuedAt = Math.floor(Date.now() / 1000)
+      const first = await postMessages(server.app, { headers: trustedV2ChildHeaders(session, "msg_first", { issuedAt }), model, effort: "high", stream: false, content: opening })
+      const reply = z.object({ content: z.array(z.object({ type: z.literal("text"), text: z.string() })) }).parse(await first.json())
+      expect(durableRoute(route).profileId).toBe("work")
+
+      failingDirs.add("prof-work")
+      const request: PostMessagesOptions = { headers: trustedV2ChildHeaders(session, "msg_next", { issuedAt: issuedAt + 1 }), model, effort: "high", stream: false,
+        content: [{ role: "user", content: opening }, { role: "assistant", content: reply.content }, { role: "user", content: "Review the next change" }] }
+      const next = await postMessages(server.app, request)
+      expect(next.status, await next.text()).toBe(200)
+      expect(decodeAgyPriorityAssignment("opencode:" + route, durableRoute(route))).toBe("claude-opus-5-5-high")
+
+      const retry = await postMessages(server.app, request)
+      expect(retry.status, await retry.text()).toBe(409)
+      expect(retry.headers.get("x-should-retry")).toBe("false")
+    } finally { await server.closeBackend?.() }
+  })
+
+  it("does not infer a delayed child prompt after a newer prompt completes without a saved answer", async () => {
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const open = () => createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)) } })
+    let server = open()
+    try {
+      const session = "ses_child_delayed_retry"
+      const model = "claude-sonnet-5-5"
+      const issuedAt = Math.floor(Date.now() / 1000)
+      const progressAt = issuedAt * 1000
+      const original = { headers: trustedV2ChildHeaders(session, "msg_first", { issuedAt, progressAt }), model,
+        effort: "high", stream: false, content: "First child instruction" }
+      const first = await postMessages(server.app, original)
+      expect(first.status, await first.text()).toBe(200)
+      const next = await postMessages(server.app, { ...original,
+        headers: trustedV2ChildHeaders(session, "msg_second", { issuedAt, progressAt: progressAt + 1 }), content: "Next child instruction" })
+      expect(next.status, await next.text()).toBe(200)
+      const owner = durableRoute(session + "#reviewer")
+      expect(owner.profileId).toBe("agy-account")
+
+      await server.closeBackend?.()
+      server = open()
+      const stale = await postMessages(server.app, original)
+      expect(stale.status, await stale.text()).toBe(409)
+      expect(stale.headers.get("x-should-retry")).toBe("false")
+      expect(durableRoute(session + "#reviewer")).toEqual(owner)
+      expect(capturedSdkCalls).toEqual([])
+    } finally { await server.closeBackend?.() }
+  })
+
+  it("runs a verified automatic checkpoint once on the existing child AGY owner", async () => {
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)) } })
+    try {
+      const session = "ses_child_checkpoint"
+      const model = "claude-opus-5-5"
+      const issuedAt = Math.floor(Date.now() / 1000)
+      const progressAt = issuedAt * 1000
+      const first = await postMessages(server.app, { headers: trustedV2ChildHeaders(session, "msg_first", { issuedAt, progressAt }),
+        model, effort: "high", stream: false, content: "First child instruction" })
+      expect(first.status, await first.text()).toBe(200)
+      const text = "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.\n\n<summary>\nContinue the review.\n</summary>\n</conversation-checkpoint>"
+      const content = [{ role: "user", content: [{ type: "text", text }] }] as const
+      const checkpoint = createHash("sha256").update(JSON.stringify(content)).digest("base64url")
+      const headers = trustedV2ChildHeaders(session, "msg_checkpoint", { issuedAt, progressAt: progressAt + 1, checkpoint })
+      const continuation = { headers, model, effort: "high", stream: false, content } as const
+      process.env.MERIDIAN_PROFILE_ORDER = "work,personal"
+      const incompatible: readonly PostMessagesOptions[] = [
+        { ...continuation, effort: "medium" },
+        { ...continuation, content: [...content, { role: "user", content: "A different prompt" }] },
+      ]
+      for (const request of incompatible) {
+        const refused = await postMessages(server.app, request)
+        expect(refused.status, await refused.text()).toBe(409)
+        expect(refused.headers.get("x-should-retry")).toBe("false")
+      }
+      const next = await postMessages(server.app, continuation)
+      expect(next.status, await next.text()).toBe(200)
+      const owner = durableRoute(session + "#reviewer")
+      expect(decodeAgyPriorityAssignment("opencode:" + session + "#reviewer", owner)).toBe("claude-opus-5-5-high")
+      const retry = await postMessages(server.app, continuation)
+      expect(retry.status, await retry.text()).toBe(409)
+      expect(retry.headers.get("x-should-retry")).toBe("false")
+      expect(durableRoute(session + "#reviewer")).toEqual(owner)
+      expect(capturedSdkCalls).toEqual([])
+    } finally { await server.closeBackend?.() }
+  })
+
+  it("keeps a child's exposed AGY attempt fenced even with a newer child proof", async () => {
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)) } })
+    try {
+      const session = "ses_child_fenced"
+      const model = "claude-sonnet-5-5"
+      const now = Math.floor(Date.now() / 1000)
+      const first = await postMessages(server.app, { headers: trustedV2ChildHeaders(session, "msg_partial", { issuedAt: now }), model, stream: true, content: "COALESCED_QUOTA" })
+      expect(await first.text()).toContain("Quota exhausted")
+      const blocked = await postMessages(server.app, { headers: trustedV2ChildHeaders(session, "msg_next", { issuedAt: now + 1 }), model, stream: false, content: "Continue reviewing" })
+      expect(blocked.status, await blocked.text()).toBe(409)
+      expect(blocked.headers.get("x-should-retry")).toBe("false")
+      expect(capturedSdkCalls).toEqual([])
+    } finally { await server.closeBackend?.() }
+  })
+
+  it.each([
+    { item: "unsupported effort", effort: "xhigh", attested: true },
+    { item: "unsigned child", effort: "high", attested: false },
+  ])("keeps $item on Claude", async ({ effort, attested }) => {
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)) } })
+    try {
+      const session = "ses_child_compatibility"
+      const headers = attested ? trustedV2ChildHeaders(session, "msg_delegate") : {
+        "x-opencode-session": session, "x-opencode-agent-mode": "subagent", "x-opencode-agent-name": "reviewer",
+      }
+      const result = await postMessages(server.app, { headers, model: "claude-sonnet-5-5", effort, stream: false, content: "Review the code" })
+      expect(result.status, await result.text()).toBe(200)
+      expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work"])
+    } finally { await server.closeBackend?.() }
   })
 
   it("falls through the Claude pool to agy and recovers its first tool batch after restart", async () => {

@@ -21,7 +21,7 @@ conversation identity and the right request shape:
   catalog and delegates streaming, tools and cancellation to Pi's built-in
   Anthropic implementation (installed by `meridian setup --client pi`).
 - `priority-attestation.ts` — shared client-side signer for human-turn
-  (priority failback) attestations.
+  failback and OpenCode V2 child pool admission.
 
 ## Boundary
 
@@ -39,6 +39,22 @@ conversation identity and the right request shape:
   [`adapters`](../src/proxy/adapters/SPEC.md).
 - Identity headers a client or stale configuration may have set are replaced,
   never trusted, so a request cannot bind to an unrelated conversation.
+- OpenCode V2 signs a visible agent's child prompt only when a fresh host
+  lookup confirms the exact non-fork session has a parent. The hook's
+  `primary` request kind also covers delegated model loops in every agent
+  mode. A prompt-bound skill or instruction notice can accompany a child
+  prompt, but does not start one. Root human-turn proof still requires a
+  visible `primary` agent and keeps its original context rules.
+- The next ordinary child request can attest a completed automatic textual
+  checkpoint at the start of host context. The outgoing messages must carry
+  that checkpoint and its summary. The proof binds the message array and
+  uses the checkpoint record's stable creation time for ordering. A running,
+  manual or native compaction is not checkpoint proof. A synthetic step
+  notice may accompany the checkpoint but cannot attest an earlier prompt.
+- Ordinary child steps use an agent-scoped route even when a step has no
+  prompt proof. Native parent/session headers can retain that scope when a
+  host lookup fails, but never authorize pool admission. Compaction and
+  one-shots do not receive the child scope.
 - OpenCode V2 attached compaction (`fork-compaction`) and Pi compaction and
   side calls (`fork-side-call`) declare a `fork-` source, never `subagent-`:
   they carry the conversation's history, so they keep its model tier. Owner

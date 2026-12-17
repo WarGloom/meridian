@@ -16,6 +16,7 @@
  */
 
 import type * as Plugin from "@opencode-ai/plugin/promise/plugin"
+import { createHash } from "node:crypto"
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import {
@@ -32,6 +33,7 @@ import {
 export const SUPPORTED_OPENCODE_V2_VERSION = "0.0.0-beta-18314"
 
 const MERIDIAN_PROVIDERS = new Set(["anthropic", "meridian"])
+const CHILD_SCOPE_HEADER = "x-meridian-opencode-child"
 const MERIDIAN_CATALOG_PROVIDER = "meridian"
 const PARENT_SESSION_ONE_SHOTS = new Set(["title", "summary"])
 const ATTACHED_COMPACTION_AGENT = "compaction"
@@ -75,6 +77,7 @@ const MERIDIAN_CONTROL_HEADERS = [
   "x-meridian-source",
   "x-opencode-agent-name",
   "x-opencode-agent-mode",
+  CHILD_SCOPE_HEADER,
   PRIORITY_ATTESTATION_HEADER,
 ] as const
 
@@ -569,19 +572,43 @@ export function isRootV2Session(value: unknown, sessionID: string): boolean {
     && value.fork === undefined
 }
 
+function hasV2Parent(sessionID: string, parentID: unknown): boolean {
+  return typeof parentID === "string" && SAFE_ID_PATTERN.test(parentID) && parentID !== sessionID
+}
+
 /**
  * Find the exact host message ID that initiated the active model loop.
  * Assistant/tool steps and selection records belong to the current loop and
- * are skipped. A synthetic/compaction/shell/skill/system or unknown initiator
- * fails closed instead of reusing an older human ID.
+ * are skipped. Other initiators fail closed, except a child's completed
+ * automatic textual checkpoint at the start of the rewritten history.
  */
-type V2HumanTurn = { readonly id: string; readonly issuedAt: number }
+type V2Prompt = { readonly id: string; readonly issuedAt: number; readonly progressAt?: number; readonly checkpointSummary?: string }
 
-export function findLatestV2HumanTurn(value: unknown): V2HumanTurn | undefined {
+function findLatestV2Prompt(value: unknown, kind: "human" | "child" = "human"): V2Prompt | undefined {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_CONTEXT_ENTRIES) return undefined
+  let promptSkillOwner: string | undefined
+  let instructionNotice = false
+  let checkpointOnly = false
   for (let index = value.length - 1; index >= 0; index -= 1) {
     const message = value[index]
     if (!isRecord(message) || typeof message.type !== "string") return undefined
+    if (kind === "child") {
+      if (message.type === "synthetic") {
+        checkpointOnly = true
+        continue
+      }
+      if (message.type === "system" && isRecord(message.metadata) && message.metadata.notice === "instructions") {
+        instructionNotice = true
+        continue
+      }
+      if (message.type === "skill" && isRecord(message.source) && message.source.kind === "prompt"
+        && typeof message.source.messageID === "string") {
+        if (promptSkillOwner !== undefined && promptSkillOwner !== message.source.messageID) return undefined
+        promptSkillOwner = message.source.messageID
+        continue
+      }
+      if (message.type === "assistant" && (instructionNotice || promptSkillOwner !== undefined)) return undefined
+    }
     if (
       message.type === "assistant"
       || message.type === "agent-switched"
@@ -590,19 +617,50 @@ export function findLatestV2HumanTurn(value: unknown): V2HumanTurn | undefined {
     ) {
       continue
     }
-    if (message.type !== "user" || typeof message.id !== "string" || !SAFE_ID_PATTERN.test(message.id)) {
+    const checkpointSummary = kind === "child" && index === 0 && message.type === "compaction"
+      && message.status === "completed" && message.reason === "auto" && message.native === undefined
+      && typeof message.summary === "string" ? message.summary : undefined
+    if (((message.type !== "user" || checkpointOnly) && checkpointSummary === undefined)
+      || typeof message.id !== "string" || !SAFE_ID_PATTERN.test(message.id)) {
       return undefined
     }
+    if (promptSkillOwner !== undefined && promptSkillOwner !== message.id) return undefined
     const time = isRecord(message.time) ? message.time : undefined
     const createdAt = time?.created
     if (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) || createdAt < 0) return undefined
-    return { id: message.id, issuedAt: Math.floor(createdAt / 1000) }
+    const issuedAt = Math.floor(createdAt / 1000)
+    if (kind === "human") return { id: message.id, issuedAt }
+    if (createdAt === 0) return undefined
+    return checkpointSummary === undefined ? { id: message.id, issuedAt, progressAt: createdAt } : {
+      id: message.id, issuedAt: Math.floor(Date.now() / 1000), progressAt: createdAt, checkpointSummary,
+    }
   }
   return undefined
 }
 
+async function checkpointDigest(request: Request, summary: string): Promise<string | undefined> {
+  let body: unknown
+  try {
+    body = await request.clone().json()
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof TypeError) return undefined
+    throw error
+  }
+  if (!isRecord(body) || !Array.isArray(body.messages)) return undefined
+  const head: unknown = body.messages[0]
+  const block: unknown = isRecord(head) && head.role === "user" && Array.isArray(head.content) ? head.content[0] : undefined
+  if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") return undefined
+  const text = block.text
+  const summaryStart = text.indexOf("\n\n")
+  if (!text.startsWith("<conversation-checkpoint>\n") || summaryStart < 0 || !text.endsWith("\n</conversation-checkpoint>")
+    || !text.startsWith(`\n\n<summary>\n${summary}\n</summary>`, summaryStart)) return undefined
+  return createHash("sha256").update(JSON.stringify(body.messages)).digest("base64url")
+}
+
+export { findLatestV2Prompt as findLatestV2HumanTurn }
+
 export function findLatestV2HumanMessageId(value: unknown): string | undefined {
-  return findLatestV2HumanTurn(value)?.id
+  return findLatestV2Prompt(value)?.id
 }
 
 const MeridianV2Plugin = {
@@ -742,36 +800,40 @@ const MeridianV2Plugin = {
       return metadata
     }
 
-    const resolveHumanTurn = async (
-      input: { sessionID: string; agent: string },
+    const resolveRoutingPrompt = async (
+      input: { sessionID: string; agent: string; kind?: string },
       headers: MutableHeaders,
       metadata: ResolvedAgentMetadata,
-      kind: string | undefined,
-    ): Promise<V2HumanTurn | undefined> => {
+    ): Promise<(V2Prompt & { readonly kind: "human" | "child" }) | undefined> => {
       const sessionID = String(input.sessionID)
       const agent = String(input.agent)
       if (
-        (kind !== undefined && kind !== "primary")
-        || !metadata.authoritative
-        || metadata.exactMode !== "primary"
-        || metadata.traits.hidden
+        (input.kind !== undefined && input.kind !== "primary")
         || INTERNAL_ROUTING_AGENT_IDS.has(agent)
-        || safeAgentName(agent) !== agent
-        || getHeader(headers, "x-meridian-profile") !== undefined
       ) {
         return undefined
       }
 
+      const canAttest = metadata.authoritative && !metadata.traits.hidden && safeAgentName(agent) === agent
+        && getHeader(headers, "x-meridian-profile") === undefined
       const controller = new AbortController()
       try {
-        const result = await withTimeout(Promise.all([
-          context.session.get({ sessionID }, { signal: controller.signal }),
-          context.session.context({ sessionID }, { signal: controller.signal }),
-        ]), LOOKUP_TIMEOUT_MS)
-        if (!result || !isRootV2Session(result[0], sessionID)) return undefined
-        return findLatestV2HumanTurn(result[1])
-      } catch {
-        return undefined
+        const [sessionResult, contextResult] = await Promise.allSettled([
+          withTimeout(context.session.get({ sessionID }, { signal: controller.signal }), LOOKUP_TIMEOUT_MS),
+          canAttest ? withTimeout(context.session.context({ sessionID }, { signal: controller.signal }), LOOKUP_TIMEOUT_MS) : undefined,
+        ])
+        const session = sessionResult.status === "fulfilled" ? sessionResult.value : undefined
+        const child = isRecord(session) && session.id === sessionID && session.fork === undefined
+          && hasV2Parent(sessionID, session.parentID)
+        if (child || (session === undefined && getHeader(headers, "x-opencode-session-id") === sessionID
+          && hasV2Parent(sessionID, getHeader(headers, "x-opencode-parent-session-id")))) {
+          setHeader(headers, CHILD_SCOPE_HEADER, "1")
+        }
+        if (!canAttest || contextResult.status !== "fulfilled"
+          || (!child && (metadata.exactMode !== "primary" || !isRootV2Session(session, sessionID)))) return undefined
+        const kind = child ? "child" : "human"
+        const prompt = findLatestV2Prompt(contextResult.value, kind)
+        return prompt && { ...prompt, kind }
       } finally {
         controller.abort()
       }
@@ -791,15 +853,20 @@ const MeridianV2Plugin = {
           const kind = requestKind(input)
           const metadata = await apply({ ...input, kind }, input.request.headers, true)
           if (!metadata) return
-          const humanTurn = await resolveHumanTurn(input, input.request.headers, metadata, kind)
-          if (!humanTurn) return
-          const token = createPriorityAttestation({
+          const prompt = await resolveRoutingPrompt({ ...input, kind }, input.request.headers, metadata)
+          if (!prompt) return
+          const checkpoint = prompt.checkpointSummary !== undefined && kind === "primary"
+            ? await checkpointDigest(input.request, prompt.checkpointSummary) : undefined
+          if (prompt.checkpointSummary !== undefined && checkpoint === undefined) return
+          const identity = {
             generation: stable ? "oc2v2016" : "oc2b18314",
             sessionId: String(input.sessionID),
             agentId: String(input.agent),
-            humanMessageId: humanTurn.id,
-            issuedAt: humanTurn.issuedAt,
-          })
+            issuedAt: prompt.issuedAt,
+          } as const
+          const token = createPriorityAttestation(prompt.kind === "child"
+            ? { ...identity, childMessageId: prompt.id, childMode: metadata.traits.mode, progressAt: prompt.progressAt, checkpoint }
+            : { ...identity, humanMessageId: prompt.id })
           if (token) setHeader(input.request.headers, PRIORITY_ATTESTATION_HEADER, token)
         }, { providerID }))
       }
