@@ -22,6 +22,8 @@ const emit = value => {
 }
 const nativePrompts = []
 let replayMarker
+// Warm turns share one Meridian request ledger, so MCP request IDs stay unique across a process's turns.
+let nextId = 0
 async function main(inputPrompt) {
   if (args[0] === '--version') return console.log(process.env.AGY_FIXTURE_VERSION || '1.5.27')
   if (args[0] === 'models') return console.log('fixture-model\tFixture Model\nfixture-model-high\tFixture High\ngemini-fixture-low\tGemini Low\ngemini-fixture-medium\tGemini Medium\ngemini-fixture-high\tGemini High\nclaude-sonnet-5-5-high\tClaude Sonnet High\nclaude-sonnet-5-5-low\tClaude Sonnet Low\nclaude-opus-5-5-high\tClaude Opus High')
@@ -183,7 +185,6 @@ async function main(inputPrompt) {
   if (prompt.includes('DENIED')) return emit({ event: 'result', result: { status: 'SUCCESS', denied_actions: [{ action: 'mcp' }] } })
   const config = JSON.parse(readFileSync('.agents/mcp_config.json', 'utf8'))
   const url = config.mcpServers.meridian_client.serverUrl
-  let nextId = 0
   const rpc = async (method, params, retryId) => {
     const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: retryId ?? ++nextId, method, params }) })
     const value = await response.json()
@@ -192,6 +193,14 @@ async function main(inputPrompt) {
     return value.result
   }
   const { tools } = await rpc('tools/list')
+  // Names-only mode: the newest schema file reference holds exactly the current MCP catalog.
+  const checkSchemaFile = async (text, required) => {
+    const reference = [...text.matchAll(/^Meridian tool schema file \(a Meridian attachment\): (.+)$/gm)].at(-1)
+    if (!reference) { if (required) throw new Error('Missing names-only schema file reference'); return }
+    const { tools: current } = await rpc('tools/list')
+    if (!require('node:util').isDeepStrictEqual(JSON.parse(readAllowed(JSON.parse(reference[1]))), current)) throw new Error('Schema file differs from the MCP catalog')
+  }
+  await checkSchemaFile(prompt, false)
   if (prompt.includes('MODEL_DELAY')) await new Promise(resolve => setTimeout(resolve, 3100))
   if (prompt.includes('CLIENT_LEDGER_BOUNDARY')) {
     for (let at = 0; at < 2; at++) {
@@ -266,6 +275,23 @@ async function main(inputPrompt) {
     let results
     if (prompt.includes('MCP_BATCH')) {
       const batch = tools.find(tool => tool.name === 'meridian_parallel')
+      if (prompt.includes('MCP_BATCH_SCHEMA_FILE')) {
+        const reference = prompt.match(/^Meridian tool schema file \(a Meridian attachment\): (.+)$/m)
+        if (!reference) return emit({ event: 'result', result: { status: 'ERROR', error: 'Missing names-only schema file reference' } })
+        const path = JSON.parse(reference[1])
+        const denied = spawnSync(process.execPath, ['policy.cjs'], {
+          input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: path + '.other' } } }), encoding: 'utf8',
+        })
+        if (JSON.parse(denied.stdout).decision !== 'deny') throw new Error('Policy allowed a different schema path')
+        for (const calls of [[], [null, null], [{ name: 'lookup', args: { key: 'a' } }, { name: 'lookup', arguments: { key: 'b' } }]]) {
+          try {
+            await rpc('tools/call', { name: batch.name, arguments: { calls } })
+            throw new Error('Malformed batch reached the client')
+          } catch (error) {
+            if (!error.message.includes('calls')) throw error
+          }
+        }
+      }
       let invalid = false
       try { await rpc('tools/call', { name: batch.name, arguments: { calls: [{ name: 'lookup', arguments: { key: 'a' } }, { name: 'lookup', arguments: { key: 7 } }] } }) }
       catch (error) { if (!String(error).includes('Invalid arguments')) throw error; invalid = true }
@@ -464,6 +490,11 @@ async function main(inputPrompt) {
     const calls = Array.from({ length: Number(prompt.match(/PARALLEL(\d+)/)?.[1] ?? 1) }, (_, n) => rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } }))
     if (prompt.includes('RPC_RETRY')) calls.push(rpc('tools/call', {name:tools[0].name,arguments:{key:'probe0'}},2))
     const results = await Promise.all(calls)
+    for (const result of results) {
+      // A tool-result continuation that changes tool_choice in names-only mode restages the catalog.
+      const followup = (JSON.parse(result.content[0].text).meridian_client_followup ?? []).flatMap(message => typeof message.content === 'string' ? [message.content] : message.content.map(block => block.text ?? '')).join('\n')
+      await checkSchemaFile(followup, followup.includes('Client tool names: '))
+    }
     if (prompt.includes('FAIL_CONTINUATION_504')) { setInterval(() => {}, 1000); return }
     if (prompt.includes('FAIL_CONTINUATION')) {
       const error = prompt.includes('_503') ? 'Service unavailable' : prompt.includes('_429') ? 'Quota exhausted; retry in 1 seconds' : prompt.includes('_401') ? 'Authentication required' : 'Fixture process lost after receiving tool results'

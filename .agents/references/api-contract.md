@@ -154,7 +154,7 @@ and telemetry. This does not provide native token limits.
 
 `antigravity.inlineToolSchemas` defaults to true. Setting it to false, or setting
 `MERIDIAN_AGY_INLINE_TOOL_SCHEMAS=0`, omits client tool schemas from submitted
-prompts and uses the `meridian_client` MCP catalog instead. An explicit backend
+prompts and supplies an exact path to Meridian's workspace schema file instead. An explicit backend
 option takes precedence over the environment variable.
 
 Antigravity token counts are planning estimates. `estimation.method`

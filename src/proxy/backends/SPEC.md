@@ -203,9 +203,15 @@ It also governs the Responses expanded-history bound when resolving
 
 Client tool schemas are embedded in prompts by default. Set
 `MERIDIAN_AGY_INLINE_TOOL_SCHEMAS=0` or `antigravity.inlineToolSchemas: false`
-to send names instead and rely on the `meridian_client` MCP catalog for exact
-schemas. Prompt rendering, replay and continuation budgets use the selected
-representation. Client tool validation remains unchanged.
+to send names instead. Meridian stages the exact client tool schemas in a
+process-owned workspace file and supplies its path in the prompt. The existing
+file-viewer hook permits that exact path, never the CLI metadata directory or
+another process's files. History loading still denies all tools. The file
+holds the same catalog as the current `meridian_client` `tools/list`, so the
+tool choice and parallel setting apply. A warm turn or tool-result continuation
+that changes the tool choice stages a new file and references it. Per-call
+validation still controls dispatch. Parallel entries require an exact tool name
+and an explicit arguments object. Prompt and replay budgets still apply.
 
 Keep the existing byte guard and apply a separate estimated token guard to
 submitted inputs. The count endpoint and the guard use a conservative estimate

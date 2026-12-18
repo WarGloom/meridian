@@ -15,7 +15,7 @@ import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
-import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, blocks, latestTypedRequest, renderAgPrompt, contractKey, exactHistoryKey, historyKey, sameAgLiveProcessContract, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
+import { AgEventQueue, AntigravityError, classifyAgFailure, agMcpCatalog, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, blocks, latestTypedRequest, renderAgPrompt, contractKey, exactHistoryKey, historyKey, sameAgLiveProcessContract, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
 import { agHistoryLimits, planAgHistory, planAgSplit } from "./antigravityHistory"
 import { AG_IMAGE_TOKENS, countAgImages, estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { AgStepBudgetError, assertAgStep, fitAgStep, fitsAgStep, type AgStepChange, type AgStepObserver } from "./antigravityStepBudget"
@@ -77,7 +77,9 @@ const envelope = z.object({
   result: z.object({ status: z.string(), conversation_id: z.string().optional(), error: z.string().optional(), denied_actions: z.array(z.unknown()).optional(), structured_output: z.unknown().optional() }).optional(),
 })
 const rpcSchema = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number()]).optional(), method: z.string(), params: z.record(z.string(), z.unknown()).optional() })
-const toolParams = z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) })
+const toolArguments = z.record(z.string(), z.unknown())
+const toolParams = z.object({ name: z.string(), arguments: toolArguments.default({}) })
+const batchParams = z.object({ calls: z.array(toolParams.extend({ arguments: toolArguments }).strict()).min(2).max(16) }).strict()
 const policyAuditEntry = z.object({ name: z.string().max(200), serverName: z.string().max(200).optional(), toolName: z.string().max(200).optional(), allowed: z.boolean() })
 
 function reply(res: ServerResponse, status: number, value: unknown) {
@@ -121,6 +123,8 @@ export class AntigravityRun {
   private replayTextDecided = false
   private writtenTokens = 0
   private readonly agentSystem: string
+  private toolSchemaFile?: string
+  private readonly toolSchemaFiles = new Set<string>()
   private outputTokens = 0
   /** Latest applied parent report: its call's total tokens, writtenTokens when it arrived, and the held round it may not have read; see SPEC.md "Input and context budgets". */
   private report?: { total: number; writes: number; unread: number }
@@ -170,7 +174,22 @@ export class AntigravityRun {
     return this.runtime.options.allowNativeBrowser ? "\nFor browser work, invoke_subagent with TypeName browser and Workspace inherit. Its chrome_devtools MCP tools are enabled; ordinary self agents may not have that browser tool catalog." : ""
   }
   private framed(request: AgRequest): AgRequest {
-    return this.agentSystem ? { ...request, system: AG_AGENT_SYSTEM_NOTE } : request
+    const reference = this.toolSchemaReference
+    if (!this.agentSystem && !reference) return request
+    return { ...request, system: [this.agentSystem ? AG_AGENT_SYSTEM_NOTE : undefined, reference].filter(Boolean).join("\n") }
+  }
+  private get toolSchemaReference(): string | undefined {
+    return this.toolSchemaFile && `Meridian tool schema file (a Meridian attachment): ${JSON.stringify(this.toolSchemaFile)}`
+  }
+  /** Names-only mode: stage the exact MCP catalog for `request` as an attachment and return its prompt reference. */
+  async stageToolSchemas(request: AgRequest): Promise<string | undefined> {
+    this.toolSchemaFile = undefined
+    if (this.runtime.options.inlineToolSchemas !== false || !this.runtime.options.allowToolBridge || !this.attachments) return undefined
+    const { tools } = agMcpCatalog(request, this.runtime.options.inlineToolSchemas)
+    if (!tools.length) return undefined
+    this.toolSchemaFile = await this.attachments.addText("tool-schemas-" + this.id, JSON.stringify(tools, null, 2))
+    this.toolSchemaFiles.add(this.toolSchemaFile)
+    return this.toolSchemaReference
   }
   private plan(request: AgRequest, observe: AgStepObserver): string[] {
     const { historyLimits: limits, promptBytes } = this.runtime
@@ -331,6 +350,7 @@ export class AntigravityRun {
       }
       const tools = [...this.request.tools, ...[parallelAgTool({ ...this.request, tool_choice: { type: "auto" } })].filter(tool => tool !== undefined)]
       this.attachments = new AgAttachments(this.workspace, this.attachmentAbort.signal, this.runtime.maxAttachmentBytes)
+      await this.stageToolSchemas(this.request)
       const messages = await this.attachments.messages(this.request.messages.slice(this.restored?.count ?? 0))
       this.steps = this.plan(this.framed({ ...this.request, messages }), observe)
       if (this.steps.length > 1 && (JSON.stringify(this.request).includes(this.replayMarker) || JSON.stringify(messages).includes(this.replayMarker))) {
@@ -560,7 +580,7 @@ export class AntigravityRun {
   }
   dispatchBatch(id: string | number, input: Record<string, unknown>): Promise<AgToolReply> {
     if (this.replayBlocksTools) throw new Error("Client tools are disabled during Antigravity history loading")
-    const parsed = z.object({ calls: z.array(toolParams).min(2).max(16) }).strict().parse(input)
+    const parsed = batchParams.parse(input)
     const key = typeof id + ':' + id
     const identity = stable({ batch: parsed })
     const existing = this.rpcCalls.get(key)
@@ -637,6 +657,7 @@ export class AntigravityRun {
       this.history = request.messages
       this.terminal = false; this.idle = false; this.outputBytes = 0
       this.steps = []; this.stepIndex = 0; this.replayText = ""; this.replayTextDecided = false
+      await this.stageToolSchemas(request)
       const limit = { bytes: this.runtime.promptBytes, tokens: this.runtime.historyLimits.stepTokens }
       const render = (messages: AgMessage[]) => renderAgPrompt({ ...this.framed(request), messages }, agNativeTools(this.runtime.options), { continuation: true, inlineToolSchemas: this.runtime.options.inlineToolSchemas }) + this.promptSuffix
       const prompt = fitAgStep({ messages: delta, render, protect: latestTypedRequest(delta), limit, observe })?.prompt ?? assertAgStep(render(delta), limit)
@@ -789,7 +810,10 @@ export class AntigravityRun {
       try { this.runtime.nativeSessions.save(this.request, this.history, { conversationId: this.conversationId, workspace: this.workspace, count: this.history.length }); retained = true }
       catch (error) { console.error('[antigravity] Native resume snapshot failed:', String(error)) }
     }
-    try { if (this.workspace && !retained) await rm(this.workspace, { recursive: true, force: true }) }
+    try {
+      if (this.workspace && !retained) await rm(this.workspace, { recursive: true, force: true })
+      else if (retained) for (const file of this.toolSchemaFiles) await rm(file, { force: true })
+    }
     catch (error) { console.error("[antigravity] Temporary workspace cleanup failed:", String(error)) }
     if (this.workspace) try { this.runtime.nativeSessions?.release(this.workspace) } catch (error) { this.stateFailure(error) }
     this.runtime.settling.delete(this.settled)
@@ -1145,14 +1169,13 @@ export class AntigravityRuntime {
       if (session) res.setHeader("mcp-session-id", session)
       const scopedId = session ? session + ":" + typeof rpc.id + ":" + rpc.id : rpc.id
       let result: unknown
-      const parallel = parallelAgTool(run.request, this.options.inlineToolSchemas)
-      const tools = [...availableAgTools(run.request), ...(parallel ? [parallel] : [])]
+      const catalog = agMcpCatalog(run.request, this.options.inlineToolSchemas)
       if (rpc.method === "initialize") result = { protocolVersion: rpc.params?.protocolVersion ?? "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "meridian-client-tools", version: "1" } }
-      else if (rpc.method === "tools/list") result = { tools: tools.map(t => ({ name: t.name, description: t.description ?? t.name, inputSchema: t.input_schema })) }
+      else if (rpc.method === "tools/list") result = { tools: catalog.tools }
       else if (rpc.method === "tools/call") {
         const params = toolParams.parse(rpc.params)
-        if (!tools.some(tool => tool.name === params.name)) throw new Error("Unknown client tool")
-        const value = await (params.name === parallel?.name ? run.dispatchBatch(scopedId, params.arguments) : run.dispatchCall(scopedId, params.name, params.arguments))
+        if (!catalog.tools.some(tool => tool.name === params.name)) throw new Error("Unknown client tool")
+        const value = await (params.name === catalog.parallel ? run.dispatchBatch(scopedId, params.arguments) : run.dispatchCall(scopedId, params.name, params.arguments))
         // CLI adds timing prose around MCP responses. An explicit JSON envelope
         // preserves the boundary between exact client bytes and harness metadata.
         result = { content: [{ type: "text", text: value.mcpText ?? await run.mcpToolText(value) }], isError: value.is_error ?? false }

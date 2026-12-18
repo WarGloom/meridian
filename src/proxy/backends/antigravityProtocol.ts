@@ -529,7 +529,13 @@ export function parallelAgTool(request: AgRequest, inlineToolSchemas = true): Ag
   if (!availableAgTools(request).length || (request.tool_choice && "disable_parallel_tool_use" in request.tool_choice && request.tool_choice.disable_parallel_tool_use)) return undefined
   let name = "meridian_parallel"
   while (request.tools.some(tool => tool.name === name)) name = "_" + name
-  return { name, description: "Execute independent client tools concurrently in one batch. Use this for parallel requests, including repeated calls to the same tool with different arguments. Each result identifies its original name and input. Follow the exact client schemas " + (inlineToolSchemas ? "supplied in the prompt." : "in the meridian_client MCP catalog."), input_schema: { type: "object", properties: { calls: { type: "array", minItems: 2, maxItems: 16, items: { type: "object", properties: { name: { type: "string", enum: availableAgTools(request).map(tool => tool.name) }, arguments: { type: "object" } }, required: ["name", "arguments"], additionalProperties: false } } }, required: ["calls"], additionalProperties: false } }
+  return { name, description: "Execute independent client tools concurrently in one batch. Use this for parallel requests, including repeated calls to the same tool with different arguments. Each result identifies its original name and input. Follow the exact client schemas " + (inlineToolSchemas ? "supplied in the prompt." : "in Meridian's tool schema file."), input_schema: { type: "object", properties: { calls: { type: "array", minItems: 2, maxItems: 16, items: { type: "object", properties: { name: { type: "string", enum: availableAgTools(request).map(tool => tool.name) }, arguments: { type: "object" } }, required: ["name", "arguments"], additionalProperties: false } } }, required: ["calls"], additionalProperties: false } }
+}
+/** The meridian_client MCP catalog for the request's current tool choice. tools/list and the names-only schema file both serve it. */
+export function agMcpCatalog(request: AgRequest, inlineToolSchemas = true) {
+  const parallel = parallelAgTool(request, inlineToolSchemas)
+  const tools = [...availableAgTools(request), ...(parallel ? [parallel] : [])]
+  return { parallel: parallel?.name, tools: tools.map(t => ({ name: t.name, description: t.description ?? t.name, inputSchema: t.input_schema })) }
 }
 export function forcedAgTool(request: AgRequest): boolean {
   return request.tool_choice?.type === "any" || request.tool_choice?.type === "tool"
@@ -542,7 +548,13 @@ export function toolChoiceInstruction(request: AgRequest, inlineToolSchemas = tr
   const parallel = parallelAgTool(request, inlineToolSchemas)
   if (contractPrimed) return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client. Its definition is among the contract tool definitions.` : "") +
     "\nThe complete client tool definitions for this response were delivered verbatim in the earlier contract loading steps. Use those exact schemas; do not read CLI metadata files to discover tools."
-  return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + (inlineToolSchemas ? JSON.stringify(parallel) : "") : "") + (inlineToolSchemas ? "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request)) : "\nClient tools and their exact schemas come from the meridian_client MCP catalog; do not read CLI metadata files to discover tools.\nClient tool names: " + JSON.stringify(availableAgTools(request).map(tool => tool.name)))
+  if (!inlineToolSchemas) {
+    const names = availableAgTools(request).map(tool => tool.name)
+    if (!names.length) return instruction
+    return instruction + (parallel ? `\nFor independent actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. Use 2 to 16 entries, each with an exact client tool name and an arguments object. Use the individual tool for one action.` : "") +
+      "\nBefore calling a client tool, use read_file (view_file on older agy) on the latest Meridian tool schema file attachment path. Read more lines if the schema is incomplete. Do not use CLI metadata. If validation fails, consult the schema and correct the arguments; do not repeat the same invalid call.\nClient tool names: " + JSON.stringify(names)
+  }
+  return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallel) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
 }
 const attachmentText = new WeakSet<object>()
 export function markAgAttachmentText<T extends AgBlock>(block: T): T { attachmentText.add(block); return block }
@@ -574,7 +586,7 @@ export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], o
     request.max_tokens ? maxTokensAgInstruction(request.max_tokens) : "",
     toolChoiceInstruction(request, inlineToolSchemas, contractPrimed),
     request.output_config?.format ? "Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n" + JSON.stringify(request.output_config.format.schema) : "",
-    "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.",
+    "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path.",
     "Client system instructions:\n" + agSystemText(request),
     omitted ? AG_OMIT_NOTE : "",
     "Client conversation:\n" + JSON.stringify(request.messages),

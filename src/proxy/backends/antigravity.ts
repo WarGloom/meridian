@@ -161,15 +161,15 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
       if (run.request.max_tokens !== body.max_tokens) {
         followup.push({ role: "user", content: [{ type: "text", text: maxTokensAgInstruction(body.max_tokens) }] })
       }
-      if (JSON.stringify(run.request.tool_choice) !== JSON.stringify(body.tool_choice)) {
-        followup.push({ role: "user", content: [{ type: "text", text: toolChoiceInstruction(body, runtime.options.inlineToolSchemas) }] })
-      }
+      const choiceChanged = JSON.stringify(run.request.tool_choice) !== JSON.stringify(body.tool_choice)
       run.request.max_tokens = body.max_tokens
       run.request.tool_choice = body.tool_choice
       run.contract = contractKey(body)
       run.busy = true
       run.history = body.messages
       try {
+        // The changed choice changes the MCP catalog; names-only mode restages its schema file.
+        if (choiceChanged) followup.push({ role: "user", content: [{ type: "text", text: [toolChoiceInstruction(body, runtime.options.inlineToolSchemas), await run.stageToolSchemas(body)].filter(Boolean).join("\n") }] })
         if (await run.accept(results, followup, observe) === "replay") {
           return recoverResults(body, signal, continuationResults, observe, run, "history-replay")
         }

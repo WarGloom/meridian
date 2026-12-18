@@ -286,16 +286,23 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect((await send({ ...initial("MISSING_STRUCTURED"), tools: [], output_config: { format } })).status).toBe(502)
     expect((await send({ ...initial("BAD_EXIT"), tools: [], output_config: { format } })).status).toBe(502)
   })
-  it("enforces forced tools, then accepts automatic selection on continuation", async () => {
-    const { send } = fixture()
+  for (const inlineToolSchemas of [true, false]) it(`enforces forced tools, then accepts automatic selection on continuation (${inlineToolSchemas ? "inline" : "names-only"} schemas)`, async () => {
+    const { send, runtime } = fixture({ inlineToolSchemas, reuseConversations: true })
     const request = { ...initial(), tools: [{ ...tool, name: "excluded" }, tool], tool_choice: { type: "tool", name: "lookup" } }
     const first = await decode(await send(request))
     expect(first.content).toHaveLength(1)
     const call = first.content[0]!
     expect(call.name).toBe("lookup")
-    const response = await send({ ...request, tool_choice: { type: "auto" }, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "receipt" }] }] })
-    expect(response.status).toBe(200)
-    expect((await decode(response)).stop_reason).toBe("end_turn")
+    const continued = { ...request, tool_choice: { type: "auto" }, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "receipt" }] }] }
+    const response = await send(continued)
+    expect(response.status, await response.clone().text()).toBe(200)
+    const answer = await decode(response)
+    expect(answer.stop_reason).toBe("end_turn")
+    // A warm turn keeps the live process while the choice, and so the MCP catalog, changes again.
+    const warm = await send({ ...continued, tool_choice: { type: "tool", name: "excluded" }, messages: [...continued.messages, { role: "assistant", content: answer.content }, { role: "user", content: "Get receipt" }] })
+    expect(warm.status, await warm.clone().text()).toBe(200)
+    expect((await decode(warm)).content.map(block => block.name)).toEqual(["excluded"])
+    expect(runtime.reused).toBe(1)
     expect((await send({ ...initial("SKIP_TOOLS"), tool_choice: { type: "any" } })).status).toBe(502)
   })
   it("rejects invalid tool arguments before delivery and permits a corrected call", async () => {
@@ -409,9 +416,9 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(stopped.stop_reason).toBe("stop_sequence")
     expect(stopped.usage).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
   })
-  it("serializes a parallel upstream batch into individually correlated client calls", async () => {
+  for (const inlineToolSchemas of [true, false]) it(`serializes a parallel upstream batch into individually correlated client calls (${inlineToolSchemas ? "inline" : "names-only"} schemas)`, async () => {
     const { metrics, plugin } = usageObserver()
-    const { send } = fixture({ plugins: [plugin] })
+    const { send } = fixture({ plugins: [plugin], inlineToolSchemas })
     const request = { ...initial("PARALLEL2"), tool_choice: { type: "auto", disable_parallel_tool_use: true } }
     let messages: unknown[] = request.messages
     for (let i = 0; i < 2; i++) {
@@ -452,10 +459,12 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(await steps()).toHaveLength(1) // The batch never became a stdin input step.
     expect(await decode(await send(next))).toEqual(answer)
   })
-  for (const mode of ['MCP_BATCH', 'MCP_SESSIONS']) it(`${mode}: atomically validates and independently correlates two actions`, async () => {
-    const { send } = fixture()
+  for (const mode of ['MCP_BATCH', 'MCP_BATCH_SCHEMA_FILE', 'MCP_SESSIONS']) it(`${mode}: atomically validates and independently correlates two actions`, async () => {
+    const { send } = fixture({ inlineToolSchemas: mode !== 'MCP_BATCH_SCHEMA_FILE' })
     const request = initial(mode)
-    const first = await decode(await send(request))
+    const responseWithCalls = await send(request)
+    expect(responseWithCalls.status, await responseWithCalls.clone().text()).toBe(200)
+    const first = await decode(responseWithCalls)
     const calls = first.content.filter(block => block.type === 'tool_use')
     expect(calls.map(call => call.input?.key).sort()).toEqual(['a', 'b'])
     const results = calls.map(call => ({ type: 'tool_result', tool_use_id: call.id, content: 'RESULT_' + call.input?.key })).reverse()

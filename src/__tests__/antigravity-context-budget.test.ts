@@ -281,7 +281,9 @@ describe("Antigravity context budgeting", () => {
     expect((await send(messages, { system })).status).toBe(200)
     const [plain, instructed] = await steps()
     expect(plain?.agent).toBeUndefined()
-    expect(plain?.prompt).toBe(renderAgPrompt(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages }), [], { inlineToolSchemas: false }))
+    const reference = plain?.prompt.match(/^Meridian tool schema file \(a Meridian attachment\): .+$/m)?.[0]
+    expect(reference).toBeDefined()
+    expect(plain?.prompt).toBe(renderAgPrompt(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages, system: reference }), [], { inlineToolSchemas: false }))
     expect(instructed?.prompt).not.toContain("SHORT_SYSTEM")
     expect(instructed?.agent).toEndWith("\n\nSHORT_SYSTEM\nSECOND_BLOCK\n")
     expect(instructed && unpack(instructed.prompt)).toEqual(messages)
