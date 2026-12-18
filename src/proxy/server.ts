@@ -134,7 +134,7 @@ import { describeLocalBootIdentity } from "./session/processIncarnation"
 import { openCodePrimaryAgentContextHash, requiresOpenCodeAgentReplay } from "./adapters/opencodeAgentContext"
 import { getOpenCodeSourceFeatureOverrides } from "./adapters/opencodeSourceFeatures"
 import { detectServerTools, serverToolErrorMessage } from "./tools"
-import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
+import { abandonedFromBlockIndex, isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
 import { checkEmptyToolInputs, checkUndeliveredToolUses, type EnvelopeViolation } from "./envelopeIntegrity"
 import { classifyTurnOutcome, createRecoveryLifter, hasTruncatableText, shouldAttemptRecovery, shouldInjectSilentTurn, SILENT_TURN_NUDGE } from "./turnOutcome"
 import { resolveAgentAlias } from "./agentMatch"
@@ -555,11 +555,18 @@ interface PriorityAttemptExposure {
   /** Reports a Claude provisional publication that is staged but not finalized. */
   hasPendingPublication?: () => boolean
   finalized?: boolean
+  /**
+   * Reports at settlement that Meridian ended this attempt with the cut-retry
+   * error on a wire that completes a tool call only at its block stop, and no
+   * publication became uncertain (profiles-routing spec).
+   */
+  discardedForRetry?: () => boolean
 }
 
-/** An attempt that exposed output or a side effect, or holds a pending publication, may never be released for replay. */
+/** An attempt that exposed output or a side effect, or holds a pending publication, may never be released for replay.
+ *  Output that a cut-retry terminal discarded does not count (profiles-routing spec). */
 function isAttemptExposed(exposure: PriorityAttemptExposure | null | undefined): boolean {
-  return Boolean(exposure?.committed || exposure?.agyPublicationPending || exposure?.hasPendingPublication?.())
+  return Boolean((exposure?.committed && !exposure.discardedForRetry?.()) || exposure?.agyPublicationPending || exposure?.hasPendingPublication?.())
 }
 
 interface HandleMessagesOptions {
@@ -8139,6 +8146,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // dedupe captured tool_uses against what was already forwarded
             // when recovering gracefully from max_turns (see catch below).
             const streamedToolUseIds = new Set<string>()
+            // SDK block index of each client tool_use the current model call
+            // streamed. A Claude Code message_stop that abandons all of them
+            // makes the next message_start a cut retry (proxy-core spec).
+            const callToolUseSdkIndices = new Map<string, number>()
+            let cutRetryPending = false
+            let cutRetryTerminal = false
             // The turn's terminal message_delta, withheld rather than forwarded
             // inline. `message_delta` is the frame stock Anthropic clients
             // finalize a message on, so anything appended after it — recovered
@@ -8844,6 +8857,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   } else if (earlyStopEnabled && message.type === "user" && !earlyStopFired) {
                     noteUserContent(earlyStop, (message as any).message?.content)
                   }
+                  // A tool_result means Claude Code took the tool path: the next message_start is turn 2.
+                  if (
+                    message.type === "user" && Array.isArray(message.message.content)
+                    && message.message.content.some(block => block.type === "tool_result")
+                  ) cutRetryPending = false
                   if (trackUncapturedTools && message.type === "user") {
                     for (const { id, name, reason } of cliRejectedToolResultDetails(message.message.content)) {
                       cliRejectedTools.set(id, {
@@ -8955,6 +8973,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (eventType === "message_start") {
                       skipBlockIndices.clear()
                       sdkToClientIndex.clear()
+                      const cutRetry = cutRetryPending
+                      cutRetryPending = false
+                      callToolUseSdkIndices.clear()
                       const startUsage = (event as unknown as { message?: { usage?: TokenUsage } }).message?.usage
                       if (startUsage) lastUsage = { ...lastUsage, ...startUsage }
                       // Only emit the first message_start — subsequent ones are internal SDK turns.
@@ -8966,6 +8987,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       if (messageStartEmitted) {
                         if (passthrough && streamedToolUseIds.size > 0) {
                           if (!streamClosed) {
+                            if (cutRetry) {
+                              // This message continues a response whose client calls
+                              // Claude Code abandoned; it is not turn 2. Stop the SDK
+                              // and end with a retryable error (stream catch below).
+                              cutRetryTerminal = true
+                              claudeLog("passthrough.cut_retry_abandoned", { mode: "stream", toolUses: streamedToolUseIds.size })
+                              throw new Error("Claude Code continued a response cut off after its client tool calls were streamed")
+                            }
                             flushOpenClientBlocks("turn2_suppression")
                             if (earlyStopEnabled) {
                               // Alternate SDK ordering: turn 2 can start before
@@ -8994,6 +9023,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (eventType === "message_stop") {
                       // Peek: if there are more events coming, skip this message_stop
                       // We handle this by only emitting message_stop at the very end (after the loop)
+                      // Claude Code's own stop for a failed API stream names the
+                      // first block it abandoned (an @internal SDK field).
+                      const abandonedFrom = abandonedFromBlockIndex(message)
+                      cutRetryPending = abandonedFrom !== undefined && streamedToolUseIds.size > 0
+                        && [...streamedToolUseIds].every(id => (callToolUseSdkIndices.get(id) ?? -1) >= abandonedFrom)
                       continue
                     }
 
@@ -9053,6 +9087,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                           streamedToolUseIds.add(block.id)
                         }
                         if (passthrough && eventIndex !== undefined) {
+                          if (block.id) callToolUseSdkIndices.set(block.id, eventIndex)
                           const clientTool = requestTools.find((tool: { name: string }) => tool.name === block.name)
                           // NOTE: agent-specific — Task still buffers for alias normalization.
                           if (block.name.toLowerCase() === "task" || hasRepairableToolInput(clientTool?.input_schema)) {
@@ -10306,6 +10341,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   type: verdict.type === "upstream_timeout" ? "timeout_error" : verdict.type,
                   message: verdict.message,
                 }
+              } else if (cutRetryTerminal) {
+                streamErr = { status: 500, type: "api_error", message: "The upstream response was cut off mid-stream; retry the request." }
               } else {
                 streamErr = classifyBookkeepingFailure(error, errMsg, model)
               }
@@ -11038,7 +11075,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // A safeguard refusal is the one exception: it was not cut off,
               // and "max_tokens" tells the client to continue, which resends
               // the refused conversation (#1511).
-              if (messageStartEmitted) {
+              if (cutRetryTerminal) {
+                // The error alone: the abandoned call stays open and no terminal
+                // pair follows (proxy-core spec). Release needs a wire that
+                // completes a tool call only at its block stop: Anthropic
+                // Messages or the Responses hop (profiles-routing spec).
+                const errorSent = safeEnqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
+                  type: "error",
+                  error: providerErrorBody(streamErr, refusal, streamRetryAfter),
+                })}\n\n`), "cut_retry_error_event")
+                if (
+                  errorSent && options.priorityAttemptExposure
+                  && (c.req.header("x-meridian-internal-hop") !== internalHopToken || adapter.name === "codex")
+                ) {
+                  options.priorityAttemptExposure.discardedForRetry = () => uncertainPublications.size === 0
+                }
+              } else if (messageStartEmitted) {
                 // An upstream failure can cut a block between its start and
                 // stop. Close every forwarded block before any terminal or
                 // error frame so the client never commits a dangling envelope.

@@ -12,6 +12,7 @@
  */
 import { describe, it, expect } from "bun:test"
 import {
+  abandonedFromBlockIndex,
   clientAbortDisposition,
   coalesceCompleteToolResultContinuation,
   toolResultUndo,
@@ -801,5 +802,17 @@ describe("pi 0.85+ mid-conversation effort system messages (#1047)", () => {
     expect(res).toEqual([
       { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "data" }] },
     ])
+  })
+})
+
+describe("abandonedFromBlockIndex", () => {
+  it("reads Claude Code's abandoned_blocks and states nothing when the field is absent or malformed", () => {
+    const stop = (abandoned?: unknown) => ({ type: "stream_event", event: { type: "message_stop" }, ...(abandoned === undefined ? {} : { abandoned_blocks: abandoned }) })
+    expect(abandonedFromBlockIndex(stop({ api_message_id: "msg_1", from_block_index: 2 }))).toBe(2)
+    expect(abandonedFromBlockIndex(stop({ api_message_id: "msg_1", from_block_index: 0 }))).toBe(0)
+    for (const malformed of [undefined, null, 3, {}, { from_block_index: "2" }, { from_block_index: -1 }, { from_block_index: 1.5 }]) {
+      expect(abandonedFromBlockIndex(stop(malformed))).toBeUndefined()
+    }
+    expect(abandonedFromBlockIndex(null)).toBeUndefined()
   })
 })

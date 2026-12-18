@@ -6043,6 +6043,154 @@ describe("Integration: passthrough early stop", () => {
     expect(lookupSharedSession(`${sessionHeader}-${TEST_RUN_ID}`)).toBeUndefined()
   })
 
+  // Claude Code ends a response whose API stream failed with its own
+  // message_stop carrying `abandoned_blocks`, and leaves an open tool_use block
+  // unclosed. With no completed call kept, it nudges the model and starts a new
+  // message that continues the response: a cut retry, not turn 2.
+  const cutRetryScript = (abandoned: unknown): any[] => [
+    messageStart("msg_cut"),
+    textBlockStart(0),
+    textDelta(0, "Reading it now."),
+    blockStop(0),
+    assistantMessage([{ type: "text", text: "Reading it now." }]),
+    toolUseBlockStart(1, "read", "tu-cut"),
+    inputJsonDelta(1, '{"file_pa'),
+    { ...messageStop(), ...(abandoned === undefined ? {} : { abandoned_blocks: abandoned }) },
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "Your response above was cut off mid-stream." }] } },
+    messageStart("msg_cut_continued"),
+    toolUseBlockStart(0, "read", "tu-continued"),
+    inputJsonDelta(0, '{"file_path":"cut"}'),
+    blockStop(0),
+    messageDelta("tool_use"),
+    messageStop(),
+    assistantMessage([{ type: "tool_use", id: "tu-continued", name: "read", input: { file_path: "cut" } }]),
+    userDenyMessage("tu-continued"),
+  ]
+  const cutRequest = {
+    model: "claude-sonnet-4-5",
+    max_tokens: 400,
+    stream: true,
+    tools: [READ_TOOL],
+    messages: [
+      { role: "user", content: "seed" },
+      { role: "assistant", content: "seed" },
+      { role: "user", content: "read cut" },
+    ],
+  }
+  const cutRetryErrors = (events: ReturnType<typeof parseSSE>) =>
+    events.filter(e => e.event === "error" && JSON.stringify(e.data).includes("cut off mid-stream"))
+
+  it("stream: a Claude Code cut retry ends with a retryable error instead of turn-2 suppression", async () => {
+    const sessionHeader = "es-cut-retry"
+    mockMessages = [assistantMessage([{ type: "text", text: "seed" }])]
+    await (await post(app, { ...cutRequest, stream: false, messages: [{ role: "user", content: "seed" }] }, sessionHeader)).text()
+    expect(lookupSharedSession(`${sessionHeader}-${TEST_RUN_ID}`)).toBeDefined()
+    mockMessages = cutRetryScript({ api_message_id: "msg_cut", from_block_index: 1 })
+    yieldedCount = 0
+
+    const events = parseSSE(await (await post(app, cutRequest, sessionHeader)).text())
+    // The abandoned call is already on the wire. It stays open: a close would
+    // hand the client a truncated call to execute.
+    expect(events.some(e => e.event === "content_block_start" && JSON.stringify(e.data).includes('"id":"tu-cut"'))).toBe(true)
+    expect(events.filter(e => e.event === "content_block_stop").map(e => e.data.index)).toEqual([0])
+    expect(events.some(e => JSON.stringify(e.data).includes("tu-continued"))).toBe(false)
+    expect(events.filter(e => e.event === "message_delta" || e.event === "message_stop")).toEqual([])
+    expect(events.at(-1)).toMatchObject({ event: "error", data: { type: "error", error: { type: "api_error" } } })
+    expect(cutRetryErrors(events)).toHaveLength(1)
+    // Meridian stopped reading the SDK at the continuation's message_start.
+    expect(yieldedCount).toBe(10)
+    // The cut attempt is not resumable; the client's retry replays its history.
+    expect(lookupSharedSession(`${sessionHeader}-${TEST_RUN_ID}`)).toBeUndefined()
+
+    mockMessages = [
+      messageStart("msg_retry"),
+      textBlockStart(0),
+      textDelta(0, "retried answer"),
+      blockStop(0),
+      messageDelta("end_turn"),
+      messageStop(),
+      assistantMessage([{ type: "text", text: "retried answer" }]),
+    ]
+    const retried = await post(app, cutRequest, sessionHeader)
+    expect(retried.status).toBe(200)
+    const retriedText = await retried.text()
+    expect(retriedText).toContain("retried answer")
+    expect(retriedText).toContain('"stop_reason":"end_turn"')
+  })
+
+  it("stream: without a cut client call the second message_start keeps today's handling", async () => {
+    for (const [name, abandoned] of [
+      ["missing", undefined],
+      ["malformed", { api_message_id: "msg_cut", from_block_index: "1" }],
+    ] as const) {
+      mockMessages = cutRetryScript(abandoned)
+      const events = parseSSE(await (await post(app, cutRequest, `es-cut-${name}`)).text())
+      // Without proof of a cut, the second message_start stays turn 2, with
+      // the wire it had before cut retries were recognised: the dangling call
+      // is closed and the continuation's captured call is recovered after it.
+      expect(events.map(e => [e.event, e.data.index ?? null, (e.data.content_block as { id?: string } | undefined)?.id ?? null])).toEqual([
+        ["message_start", null, null],
+        ["content_block_start", 0, null], ["content_block_delta", 0, null], ["content_block_stop", 0, null],
+        ["content_block_start", 1, "tu-cut"], ["content_block_delta", 1, null], ["content_block_stop", 1, null],
+        ["content_block_start", 2, "tu-continued"], ["content_block_delta", 2, null], ["content_block_stop", 2, null],
+        ["message_delta", null, null], ["message_stop", null, null],
+      ])
+      expect(events.find(e => e.event === "message_delta")).toMatchObject({ data: { delta: { stop_reason: "tool_use" } } })
+      expect(cutRetryErrors(events)).toEqual([])
+    }
+
+    // A text-only cut streamed no client call: the continuation joins the
+    // same client message, as before.
+    mockMessages = [
+      messageStart("msg_text_cut"),
+      textBlockStart(0),
+      textDelta(0, "first half"),
+      blockStop(0),
+      { ...messageStop(), abandoned_blocks: { api_message_id: "msg_text_cut", from_block_index: 0 } },
+      messageStart("msg_text_continued"),
+      textBlockStart(0),
+      textDelta(0, "second half"),
+      blockStop(0),
+      messageDelta("end_turn"),
+      messageStop(),
+      assistantMessage([{ type: "text", text: "second half" }]),
+    ]
+    const textCut = parseSSE(await (await post(app, cutRequest, "es-cut-text")).text())
+    expect(cutRetryErrors(textCut)).toEqual([])
+    expect(textCut.filter(e => e.event === "content_block_start").map(e => e.data.index)).toEqual([0, 1])
+    expect(JSON.stringify(textCut)).toContain("second half")
+    expect(textCut.find(e => e.event === "message_delta")).toMatchObject({ data: { delta: { stop_reason: "end_turn" } } })
+    expect(textCut.at(-1)?.event).toBe("message_stop")
+
+    // A completed call below from_block_index is kept. Claude Code runs the
+    // tool path, so the next message_start is a genuine turn 2.
+    mockMessages = [
+      messageStart("msg_kept"),
+      toolUseBlockStart(0, "read", "tu-kept"),
+      inputJsonDelta(0, '{"file_path":"kept"}'),
+      blockStop(0),
+      textBlockStart(1),
+      textDelta(1, "and then"),
+      blockStop(1),
+      { ...messageStop(), abandoned_blocks: { api_message_id: "msg_kept", from_block_index: 1 } },
+      assistantMessage([{ type: "tool_use", id: "tu-kept", name: "read", input: { file_path: "kept" } }]),
+      userDenyMessage("tu-kept"),
+      messageStart("msg_kept_turn2"),
+      textBlockStart(0),
+      textDelta(0, "HIDDEN_KEPT_DIGEST"),
+      blockStop(0),
+      messageDelta("end_turn"),
+      messageStop(),
+      assistantMessage([{ type: "text", text: "HIDDEN_KEPT_DIGEST" }]),
+    ]
+    const kept = parseSSE(await (await post(app, cutRequest, "es-cut-kept")).text())
+    expect(cutRetryErrors(kept)).toEqual([])
+    expect(JSON.stringify(kept)).toContain('"id":"tu-kept"')
+    expect(kept.find(e => e.event === "message_delta")).toMatchObject({ data: { delta: { stop_reason: "tool_use" } } })
+    expect(kept.at(-1)?.event).toBe("message_stop")
+    expect(JSON.stringify(kept)).not.toContain("HIDDEN_KEPT_DIGEST")
+  })
+
   it("stream: concurrent unkeyed packed chat completions recover their own capped tool calls", async () => {
     const toolIds = ["unkeyed-chat-a", "unkeyed-chat-b", "unkeyed-chat-c"]
     const allAtCap = Promise.withResolvers<void>()

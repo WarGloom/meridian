@@ -136,6 +136,19 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   recovery withheld before durable priority publication reports that cause
   instead of a mapping-change error, in the stream terminal, the stream
   catch recovery and the non-stream recovery alike.
+  One exposed attempt settles as `"release"`: a passthrough cut retry that
+  Meridian ended with its retryable error (see [`proxy-core`](SPEC.md)), on a
+  client wire that completes a tool call only at its block stop. Those wires
+  are Anthropic Messages (`content_block_stop`) and the Responses translation
+  (`response.output_item.done`). Claude Code abandoned every client tool call
+  the attempt streamed and no terminal pair followed, so on those wires the
+  client gets no complete tool call and keeps none of the output. Its retry of
+  the same request then runs instead of answering 409. Chat Completions has no
+  per-call completion marker, and a client may run a call as soon as its
+  arguments parse, so a cut retry there settles as `"block"`, as on any other
+  internal hop. An attempt whose publication is pending or uncertain when it
+  settles also settles as `"block"`; settlement reads that state itself, not
+  the state when the error frame was sent.
 - **A durable attempt blocker fences the blocked request, not the
   conversation.** The blocker exists so that a request that produced output
   or ran a tool never runs again, on another account or on the same one. It

@@ -107,6 +107,9 @@ let noncanonicalToolFailureDirs = new Set<string>()
 // cap after a captured tool call, or an iterator that ends on a tool_use
 // without ever producing a canonical result.
 let noncanonicalToolAfterStartDirs = new Map<string, "max_turns" | "normal_exit">()
+// Streams where Claude Code cuts a response inside a client tool call, ends it
+// itself with `abandoned_blocks`, and starts a new message to continue it.
+let cutRetryDirs = new Set<string>()
 let promotionConcurrencyGate: PromotionConcurrencyGate | null = null
 let streamCompletionGate: StreamCompletionGate | null = null
 let latePublicationRecoveryGate: StreamCompletionGate | null = null
@@ -195,6 +198,19 @@ installSdkMock(() => ({
           if (typeof hook !== "function") throw new Error("test expected a PreToolUse hook")
           void hook({ tool_name: "read", tool_use_id: "noncanonical-tool", tool_input: {} })
           throw new Error("Reached maximum number of turns (3)")
+        }
+        if (streaming && [...cutRetryDirs].some((fragment) => dir.includes(fragment))) {
+          yield withReturnedSessionId(messageStart("msg-cut"))
+          yield withReturnedSessionId(toolUseBlockStart(0, "read", "cut-tool"))
+          yield withReturnedSessionId(inputJsonDelta(0, '{"file_pa'))
+          yield { ...withReturnedSessionId(messageStop()), abandoned_blocks: { api_message_id: "msg-cut", from_block_index: 0 } }
+          yield withReturnedSessionId(messageStart("msg-cut-continued"))
+          yield withReturnedSessionId(toolUseBlockStart(0, "read", "continued-tool"))
+          yield withReturnedSessionId(inputJsonDelta(0, "{}"))
+          yield withReturnedSessionId(blockStop(0))
+          yield withReturnedSessionId(messageDelta("tool_use"))
+          yield withReturnedSessionId(messageStop())
+          return
         }
         if ([...noncanonicalToolFailureDirs].some((fragment) => dir.includes(fragment))) {
           const hook = params.options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
@@ -589,6 +605,7 @@ beforeEach(() => {
   exposureBeforeFailureDirs = new Map()
   noncanonicalToolFailureDirs = new Set()
   noncanonicalToolAfterStartDirs = new Map()
+  cutRetryDirs = new Set()
   promotionConcurrencyGate = null
   streamCompletionGate = null
   latePublicationRecoveryGate = null
@@ -3031,6 +3048,39 @@ describe("priority routing", () => {
       content: TOOL_CONTINUATION })
     expect(await response.text()).toContain("partial from /tmp/meridian-test-prof-personal")
     expect(lookupPriorityAssignmentResult(`opencode:${sessionId}`)).toMatchObject(settledBlocker)
+  }, 20_000)
+
+  it("releases a cut-retry attempt so the client's retry of the same request runs", async () => {
+    process.env.PASSTHROUGH = "1"
+    const sessionId = "cut-retry-release"
+    const routeKey = `opencode:${sessionId}`
+    const app = createTestApp()
+    const first = await post(app, trustedOpenCodeTurnHeaders(sessionId, "human-1"), OPENING_MESSAGE)
+    expect(first.status).toBe(200)
+    const messages: readonly TestMessage[] = [
+      { role: "user", content: "unrelated opening" },
+      { role: "assistant", content: [{ type: "text", text: "unrelated reply" }] },
+      { role: "user", content: "next human turn" },
+    ]
+    const issuedAt = durableRoute(sessionId).lastHumanTurnIssuedAt
+    cutRetryDirs.add("prof-work")
+    capturedSdkCalls = []
+    const request = { stream: true, headers: trustedOpenCodeTurnHeaders(sessionId, "human-2", issuedAt + 1), content: messages, tools: readTool }
+
+    const cut = await (await postMessages(app, request)).text()
+    expect(cut).toContain("cut off mid-stream")
+    expect(cut).not.toContain("continued-tool")
+    // The client keeps no output of a cut retry and no tool ran: released, not blocked.
+    const route = lookupPriorityAssignmentResult(routeKey)
+    if (route.status === "error") throw route.error
+    expect(route).toMatchObject({ assignment: { profileId: "work" } })
+    expect(route.attempt).toBeUndefined()
+
+    cutRetryDirs.clear()
+    const resent = await postMessages(app, request)
+    expect(resent.status).toBe(200)
+    expect(await resent.text()).toContain("ok from /tmp/meridian-test-prof-work")
+    expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work", "/tmp/meridian-test-prof-work"])
   }, 20_000)
 
   it("rolls a late published promotion back to fallback when the client cancels", async () => {

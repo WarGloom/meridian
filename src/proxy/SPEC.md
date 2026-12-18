@@ -106,6 +106,34 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   context-overflow, and CLI-version classifications retain precedence, and
   `MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY=0` keeps the kill-switch
   behavior unchanged.
+- **A Claude Code cut retry ends a passthrough stream with a retryable
+  error.** When the API stream fails mid-response, Claude Code ends the
+  response itself. Its `message_stop` carries `abandoned_blocks` (an
+  `@internal` SDK field), it does not close an open `tool_use` block, and
+  blocks from `from_block_index` on never get an assistant message. If it kept
+  no completed tool call, it starts a new model call that continues the
+  response. A second passthrough `message_start` is that continuation, not
+  turn 2, when the preceding `message_stop` abandoned every client `tool_use`
+  the model call streamed and no `tool_result` came between. Meridian then
+  stops the SDK and sends only `event: error` (`api_error`, retryable): no
+  `content_block_stop` for the abandoned call and no `message_delta` or
+  `message_stop`. SSE cannot retract the abandoned call. Closing it would let
+  a client finish and run a truncated call (OpenCode runs a closed call whose
+  input never arrived as `{}`), and appending the continuation would add a
+  second call. On a wire that completes a tool call only at its block stop
+  (Anthropic Messages, the Responses translation), a client without the
+  terminal pair runs neither; OpenCode retries the same request on the same
+  model and leaves the failed message out of its history. The session mapping
+  follows the existing stream-failure rules, so the retry never resumes the
+  cut transcript. A durable priority attempt is released only on those wires
+  (see [`profiles-routing`](profiles-routing.spec.md)). An absent or malformed
+  field states nothing and keeps the turn-2 path. Known limits, all
+  pre-existing and not fixed here: a cut that Claude Code follows with no new
+  `message_start` (a non-streaming resend, an error message or nothing) still
+  takes the existing failure paths; a Claude Code without the field is treated
+  as turn 2; and when a completed client `tool_use` below `from_block_index`
+  was kept, the turn-2 path still closes the abandoned call with its truncated
+  arguments.
 
 - **Externally stopped Claude Code processes are transient.** SDK exits 143
   (SIGTERM) and 137 (SIGKILL), including the SDK's null-code `terminated by

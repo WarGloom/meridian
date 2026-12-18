@@ -573,3 +573,18 @@ export function clientAbortDisposition(input: {
   // passthrough or internal mode. Evict and replay every owned mapping.
   return { action: "evict" }
 }
+
+/**
+ * The first content-block index Claude Code abandoned when it ended a
+ * response itself because the API stream failed: `abandoned_blocks` on its
+ * synthetic message_stop, an @internal SDK field missing from the SDK typings.
+ * Blocks at that index and above get no assistant message. Undefined when the
+ * field is absent or malformed, which states nothing.
+ */
+export function abandonedFromBlockIndex(message: unknown): number | undefined {
+  if (typeof message !== "object" || message === null || !("abandoned_blocks" in message)) return undefined
+  const abandoned = message.abandoned_blocks
+  if (typeof abandoned !== "object" || abandoned === null || !("from_block_index" in abandoned)) return undefined
+  const from = abandoned.from_block_index
+  return typeof from === "number" && Number.isInteger(from) && from >= 0 ? from : undefined
+}
