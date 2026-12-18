@@ -552,7 +552,14 @@ interface PriorityAttemptExposure {
   agyQuota?: { readonly retryAfter: number | undefined }
   agyUnavailable?: { readonly retryAfter: number | undefined }
   agyPublicationPending?: boolean
+  /** Reports a Claude provisional publication that is staged but not finalized. */
+  hasPendingPublication?: () => boolean
   finalized?: boolean
+}
+
+/** An attempt that exposed output or a side effect, or holds a pending publication, may never be released for replay. */
+function isAttemptExposed(exposure: PriorityAttemptExposure | null | undefined): boolean {
+  return Boolean(exposure?.committed || exposure?.agyPublicationPending || exposure?.hasPendingPublication?.())
 }
 
 interface HandleMessagesOptions {
@@ -2404,7 +2411,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       })
       return { inner, exposure }
     }
-    const priorityPublication = options.durableRoute && options.publicationTurn
+    const priorityPublication: PrioritySessionPublication | undefined = options.durableRoute && options.publicationTurn
       ? {
           routeKey: options.durableRoute.routeKey,
           profileId: candidate,
@@ -2414,6 +2421,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           expectedAssignmentGeneration: options.durableRoute.expectedGeneration,
         }
       : undefined
+    exposure.hasPendingPublication = () => Boolean(priorityPublication?.rollback)
     // Fork the hop's telemetry, retaining the request ID for routeChain.
     const attemptMeta = { ...forkAttemptMeta(options.requestMeta, attempt), routeAttempt: attempt + 1 }
     const inner = await handleMessages(options.context, attemptMeta, {
@@ -2640,7 +2648,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               await responseCompletions.get(inner)?.catch(() => {})
               const reason = verdict.errorType
               if (agyAttempt && !exposure.agyQuota) {
-                if (!(await settle(exposure.committed || exposure.agyPublicationPending ? "block" : "release"))) { await enqueue(unavailableFrame()); return }
+                if (!(await settle(isAttemptExposed(exposure) ? "block" : "release"))) { await enqueue(unavailableFrame()); return }
                 sink.onMeaningfulForwarded()
                 for (const chunk of verdict.held) await enqueue(chunk)
                 return
@@ -2651,7 +2659,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               lastError = verdict.errorPayload
               previous = candidate
               previousReason = reason
-              if (exposure.committed) {
+              if (isAttemptExposed(exposure)) {
                 // The SDK may already have emitted content, structured
                 // output, or a tool side effect. Never replay that attempt on
                 // another account — and the client has not seen the refused
@@ -2671,9 +2679,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               continue
             }
             if (isCancelled()) break
-            if (agyAttempt) {
+            if (attemptOwnerToken) {
               await responseCompletions.get(inner)?.catch(() => {})
-              if (!exposure.finalized) await settle(exposure.committed || exposure.agyPublicationPending ? "block" : "release")
+              if (!exposure.finalized) await settle(isAttemptExposed(exposure) ? "block" : "release")
             }
             if (options.sessionKey && !options.durableRoute) {
               // Process memory preserves only legacy/keyless new-conversation
@@ -2760,7 +2768,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               if (lastInner) await responseCompletions.get(lastInner)?.catch(() => {})
             } finally {
               // Settle only after cleanup, when the exposure barrier is final.
-              if (isCancelled() || failedUnexpectedly) await settle(activeExposure?.committed || activeExposure?.agyPublicationPending ? "block" : "release")
+              if ((isCancelled() || failedUnexpectedly) && !activeExposure?.finalized) await settle(isAttemptExposed(activeExposure) ? "block" : "release")
               if (!options.requestAbortLink) requestAbort.detach()
               resolveOuterCompletion()
             }
@@ -2875,82 +2883,96 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // Profiles a refusal in THIS request already spoke for: one account under
     // another name, so asking it again only repeats the answer.
     const sharedQuota = new Set<string>()
-    for (const [attempt, candidate] of options.candidateIds.entries()) {
-      if (sharedQuota.has(candidate)) continue
-      if (options.requestAbortLink?.controller.signal.aborted || options.context.req.raw.signal.aborted) break
-      const { inner, exposure } = await runPriorityAttempt(options, attempt, candidate, attemptOwnerToken)
-      const requestSignal = options.requestAbortLink?.controller.signal ?? options.context.req.raw.signal
-      if (attemptOwnerToken && exposure.rejectedBeforeSdk && !requestSignal.aborted) {
-        if (!(await settleAttempt("release"))) return unavailableAttemptResponse()
-        return inner
-      }
-      const agyAttempt = candidate === AGY_ACCOUNT_ID && options.agy !== undefined
-      if (agyAttempt && exposure.agyUnavailable && (lastError !== null || attempt + 1 < options.candidateIds.length)) {
-        const wait = exposure.agyUnavailable.retryAfter
-        if (wait !== undefined) earliestPoolReset = Math.min(earliestPoolReset ?? Infinity, Date.now() + wait * 1000)
-        continue
-      }
-      // A non-SSE answer is decided here and keeps its HTTP status. Once an
-      // account streams, headers go out and the remaining candidates are
-      // tried inside the stream.
-      if (options.wantsStream && isEventStream(inner)) {
-        return streamPriorityDispatch(options, attemptOwnerToken, settleAttempt, {
-          attempt, inner, exposure, lastError, previous, previousReason, earliestPoolReset, sharedQuota,
-        })
-      }
-      const sniffed = await sniffAccountFailure(inner)
-      if (!sniffed.failed || (agyAttempt && !exposure.agyQuota)) {
-        if (agyAttempt && !exposure.finalized && !(await settleAttempt(exposure.committed || exposure.agyPublicationPending ? "block" : "release", candidate))) return unavailableAttemptResponse()
-        if (options.sessionKey && !options.durableRoute) {
-          // Process memory preserves only legacy/keyless new-conversation
-          // affinity. Trusted attempts publish authority at the atomic durable
-          // terminal barrier and must not poison adoption on errors or cancel.
-          const previousAssignment = priorityAssignments.get(options.sessionKey)
-          priorityAssignments.set(options.sessionKey, {
-            profileId: candidate,
-            requestId: options.publicationTurn?.turnId ?? previousAssignment?.requestId,
+    let activeExposure: PriorityAttemptExposure | undefined
+    let activeCandidate: string | undefined
+    try {
+      for (const [attempt, candidate] of options.candidateIds.entries()) {
+        if (sharedQuota.has(candidate)) continue
+        if (options.requestAbortLink?.controller.signal.aborted || options.context.req.raw.signal.aborted) break
+        activeExposure = { committed: false }
+        activeCandidate = candidate
+        const { inner, exposure } = await runPriorityAttempt(options, attempt, candidate, attemptOwnerToken, options.requestAbortLink, activeExposure)
+        const requestSignal = options.requestAbortLink?.controller.signal ?? options.context.req.raw.signal
+        if (attemptOwnerToken && exposure.rejectedBeforeSdk && !requestSignal.aborted) {
+          if (!(await settleAttempt("release"))) return unavailableAttemptResponse()
+          return inner
+        }
+        const agyAttempt = candidate === AGY_ACCOUNT_ID && options.agy !== undefined
+        if (agyAttempt && exposure.agyUnavailable && (lastError !== null || attempt + 1 < options.candidateIds.length)) {
+          const wait = exposure.agyUnavailable.retryAfter
+          if (wait !== undefined) earliestPoolReset = Math.min(earliestPoolReset ?? Infinity, Date.now() + wait * 1000)
+          continue
+        }
+        // A non-SSE answer is decided here and keeps its HTTP status. Once an
+        // account streams, headers go out and the remaining candidates are
+        // tried inside the stream.
+        if (options.wantsStream && isEventStream(inner)) {
+          return streamPriorityDispatch(options, attemptOwnerToken, settleAttempt, {
+            attempt, inner, exposure, lastError, previous, previousReason, earliestPoolReset, sharedQuota,
           })
         }
-        if (previous) {
-          claudeLog("profile.failover", { from: previous, to: candidate, reason: previousReason, sessionKey: options.sessionKey })
-          plog(`[PROXY] PRIORITY failover ${previous} -> ${candidate} (${previousReason})`)
-          // The client is about to receive a normal answer and will never learn
-          // that an account dropped out. A supervisor watching for spent
-          // accounts has to hear about it from here or not at all.
-          failoverEvents.append({
-            kind: "failover",
-            profile: previous,
-            servedBy: candidate,
-            reason: previousReason,
-            routing: options.routing ?? "priority",
-            sessionKey: options.sessionKey,
-            internalHop: false,
-            until: spentProfiles.get(previous)?.until ?? null,
-            limit: spentProfiles.get(previous)?.diagnosis ?? null,
-          })
+        const sniffed = await sniffAccountFailure(inner)
+        if (!sniffed.failed || (agyAttempt && !exposure.agyQuota)) {
+          if (attemptOwnerToken) {
+            await responseCompletions.get(inner)?.catch(() => {})
+            if (!exposure.finalized && !(await settleAttempt(isAttemptExposed(exposure) ? "block" : "release", candidate))) return unavailableAttemptResponse()
+          }
+          if (options.sessionKey && !options.durableRoute) {
+            // Process memory preserves only legacy/keyless new-conversation
+            // affinity. Trusted attempts publish authority at the atomic durable
+            // terminal barrier and must not poison adoption on errors or cancel.
+            const previousAssignment = priorityAssignments.get(options.sessionKey)
+            priorityAssignments.set(options.sessionKey, {
+              profileId: candidate,
+              requestId: options.publicationTurn?.turnId ?? previousAssignment?.requestId,
+            })
+          }
+          if (previous) {
+            claudeLog("profile.failover", { from: previous, to: candidate, reason: previousReason, sessionKey: options.sessionKey })
+            plog(`[PROXY] PRIORITY failover ${previous} -> ${candidate} (${previousReason})`)
+            // The client is about to receive a normal answer and will never learn
+            // that an account dropped out. A supervisor watching for spent
+            // accounts has to hear about it from here or not at all.
+            failoverEvents.append({
+              kind: "failover",
+              profile: previous,
+              servedBy: candidate,
+              reason: previousReason,
+              routing: options.routing ?? "priority",
+              sessionKey: options.sessionKey,
+              internalHop: false,
+              until: spentProfiles.get(previous)?.until ?? null,
+              limit: spentProfiles.get(previous)?.diagnosis ?? null,
+            })
+          }
+          return sniffed.response
         }
-        return sniffed.response
+        await responseCompletions.get(inner)?.catch(() => {})
+        const reason = sniffed.errorType
+        // Only a quota refusal has a reset to look up. Both cooldown tiers read
+        // the account's five-hour window, which says nothing about entitlement.
+        const cooldownUntil = await markPoolFailure(options, candidate, reason, sharedQuota, exposure)
+        if (earliestPoolReset === null || cooldownUntil < earliestPoolReset) {
+          earliestPoolReset = cooldownUntil
+        }
+        lastError = sniffed.errorPayload
+        lastStatus = inner.status
+        previous = candidate
+        previousReason = reason
+        if (isAttemptExposed(exposure)) {
+          // The SDK may already have emitted content, structured output, or a
+          // tool side effect even though a non-stream handler ultimately returned
+          // an account-shaped error. Never replay that attempt on another account.
+          claudeLog("priority.failover_withheld", { profile: candidate, reason: exposure.reason ?? "attempt_exposed" })
+          if (!(await settleAttempt("block", candidate))) return unavailableAttemptResponse()
+          return sniffed.response
+        }
       }
-      await responseCompletions.get(inner)?.catch(() => {})
-      const reason = sniffed.errorType
-      // Only a quota refusal has a reset to look up. Both cooldown tiers read
-      // the account's five-hour window, which says nothing about entitlement.
-      const cooldownUntil = await markPoolFailure(options, candidate, reason, sharedQuota, exposure)
-      if (earliestPoolReset === null || cooldownUntil < earliestPoolReset) {
-        earliestPoolReset = cooldownUntil
-      }
-      lastError = sniffed.errorPayload
-      lastStatus = inner.status
-      previous = candidate
-      previousReason = reason
-      if (exposure.committed) {
-        // The SDK may already have emitted content, structured output, or a
-        // tool side effect even though a non-stream handler ultimately returned
-        // an account-shaped error. Never replay that attempt on another account.
-        claudeLog("priority.failover_withheld", { profile: candidate, reason: exposure.reason ?? "attempt_exposed" })
-        if (!(await settleAttempt("block", candidate))) return unavailableAttemptResponse()
-        return sniffed.response
-      }
+    } catch (error) {
+      // An unexpected throw before stream handoff must not strand the durable
+      // claim: settle it by exposure, then surface the original error.
+      if (attemptOwnerToken && !activeExposure?.finalized) await settleAttempt(isAttemptExposed(activeExposure) ? "block" : "release", activeCandidate)
+      throw error
     }
     if (previous) {
       failoverEvents.append({
@@ -3829,6 +3851,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // From this terminal boundary onward, body cancellation may discard
         // queued bytes but must never revoke already-authoritative state.
         priorityTerminalCommitted = true
+        if (options.priorityAttemptExposure) options.priorityAttemptExposure.finalized = true
       })
 
       // The outer catch runs outside the profile's scope but still has to
@@ -6676,8 +6699,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             if (
               options.priorityPublication
               && !options.priorityPublication.rollback
-              && managedForkTarget
-              && !managedForkPublished
+              && ((managedForkTarget && !managedForkPublished) || !isResume)
             ) return true
             return invalidateNonStreamMapping()
           }
@@ -7407,6 +7429,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               abortIsOurs: true,
             })
             if (canRecoverAsToolUse) {
+              if (!isIndependentSession && options.priorityPublication && !options.priorityPublication.rollback) {
+                throw new Error("Noncanonical tool terminal withheld before durable priority publication")
+              }
               if (idleVerdict) {
                 idleStalls.clear(idleStallSessionKey)
               }
@@ -7798,6 +7823,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // Iterator visibility is not durability. Never publish a
                   // resumeSessionAt UUID unless the CLI reached its terminal
                   // result and had a chance to commit the transcript.
+                  if (options.priorityPublication && !options.priorityPublication.rollback) {
+                    throw new Error("Noncanonical tool terminal withheld before durable priority publication")
+                  }
                   if (!(await invalidateNonStreamMapping())) {
                     throw new Error("Shared session mapping changed before non-stream terminal invalidation")
                   }
@@ -9367,6 +9395,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   exitedBeforeCanonicalTerminal ||
                   (checkpointTurn && (!earlyStopFired || !sawCanonicalResult))
                 ) {
+                  if (options.priorityPublication && !options.priorityPublication.rollback) {
+                    throw new Error("Noncanonical tool terminal withheld before durable priority publication")
+                  }
                   const evicted = await evictSession(
                     profileSessionId,
                     profileScopedCwd,
@@ -10489,6 +10520,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ) {
                 // Do not grant a terminal tool checkpoint while the durable
                 // mapping still names an ancestry that lacks those calls.
+                if (mustEvictBeforeRecoveredTerminal && options.priorityPublication && !options.priorityPublication.rollback) {
+                  throw new Error("Noncanonical tool terminal withheld before durable priority publication")
+                }
                 const evicted = await evictSession(
                   profileSessionId,
                   profileScopedCwd,

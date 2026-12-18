@@ -118,11 +118,24 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   conversations drain back to a recovered preferred account
   (`priorityFailback: next-user-turn` additionally allows an attested human turn
   to fail back).
-- A durable priority attempt is released after an explicit Haiku thinking
-  validation rejection before SDK execution. The router settles the exact
-  claim before returning the validation error. The client can then correct
-  and retry the same attested turn. Other validation or runtime errors do
-  not by themselves authorize relinquishing the claim.
+- **Every unfinalized durable priority attempt settles**, for Claude and agy,
+  streaming and non-streaming alike. It settles as `"block"`, recording the
+  blocked-attempt evidence, when the attempt exposed output, structured
+  output or a tool side effect, or holds a pending or uncertain publication.
+  It settles as `"release"` when it failed or was cancelled before any
+  exposure or publication. That covers a Haiku thinking validation rejection
+  (released early, before the validation error returns, so the client can
+  correct and retry the same attested turn), a pre-exposure account failure
+  and an unexpected throw before stream handoff. A terminal that finalizes
+  publication needs no settlement. Normal and error returns settle before the
+  dispatcher returns or the stream ends. Streaming cancellation and
+  unexpected stream failure settle before `outerCompletion`,
+  `finishRequest()`, `liveAttemptRoutes` cleanup and turn-lease release, so
+  the next queued request of the conversation sees the settled state. No
+  `ownerToken` outlives its request. A noncanonical tool terminal or
+  recovery withheld before durable priority publication reports that cause
+  instead of a mapping-change error, in the stream terminal, the stream
+  catch recovery and the non-stream recovery alike.
 - **A durable attempt blocker fences the blocked request, not the
   conversation.** The blocker exists so that a request that produced output
   or ran a tool never runs again, on another account or on the same one. It

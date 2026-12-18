@@ -22,7 +22,7 @@ import { installSdkMock } from "./sdkMock"
 import { createOwnedCredentialStore } from "./modelsMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
-import { assistantMessage, messageStart, textBlockStart, textDelta, blockStop, messageDelta, messageStop, resolveMockSdkSessionId, streamEvent } from "./helpers"
+import { assistantMessage, messageStart, textBlockStart, textDelta, blockStop, messageDelta, messageStop, resolveMockSdkSessionId, streamEvent, toolUseBlockStart, inputJsonDelta } from "./helpers"
 import { createPriorityAttestation } from "../../plugin/priority-attestation"
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript"
 import { requestOptions } from "../../plugin/pi/headers"
@@ -103,6 +103,10 @@ let delayedRefusals = 0
 type ExposureBeforeFailureKind = "tool" | "structured"
 let exposureBeforeFailureDirs = new Map<string, ExposureBeforeFailureKind>()
 let noncanonicalToolFailureDirs = new Set<string>()
+// Stream shapes that reach the post-message_start terminal paths: the SDK turn
+// cap after a captured tool call, or an iterator that ends on a tool_use
+// without ever producing a canonical result.
+let noncanonicalToolAfterStartDirs = new Map<string, "max_turns" | "normal_exit">()
 let promotionConcurrencyGate: PromotionConcurrencyGate | null = null
 let streamCompletionGate: StreamCompletionGate | null = null
 let latePublicationRecoveryGate: StreamCompletionGate | null = null
@@ -175,6 +179,22 @@ installSdkMock(() => ({
           await lateGate.release
           yield withReturnedSessionId(assistantMessage([{ type: "text", text: "late recovery" }]))
           return
+        }
+        const afterStart = [...noncanonicalToolAfterStartDirs].find(([fragment]) => dir.includes(fragment))?.[1]
+        if (afterStart && streaming) {
+          yield withReturnedSessionId(messageStart("msg-noncanonical"))
+          if (afterStart === "normal_exit") {
+            yield withReturnedSessionId(toolUseBlockStart(0, "read", "noncanonical-tool"))
+            yield withReturnedSessionId(inputJsonDelta(0, "{}"))
+            yield withReturnedSessionId(blockStop(0))
+            yield withReturnedSessionId(messageDelta("tool_use"))
+            yield withReturnedSessionId(messageStop())
+            return
+          }
+          const hook = params.options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
+          if (typeof hook !== "function") throw new Error("test expected a PreToolUse hook")
+          void hook({ tool_name: "read", tool_use_id: "noncanonical-tool", tool_input: {} })
+          throw new Error("Reached maximum number of turns (3)")
         }
         if ([...noncanonicalToolFailureDirs].some((fragment) => dir.includes(fragment))) {
           const hook = params.options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
@@ -568,6 +588,7 @@ beforeEach(() => {
   delayedRefusals = 0
   exposureBeforeFailureDirs = new Map()
   noncanonicalToolFailureDirs = new Set()
+  noncanonicalToolAfterStartDirs = new Map()
   promotionConcurrencyGate = null
   streamCompletionGate = null
   latePublicationRecoveryGate = null
@@ -783,6 +804,50 @@ describe("priority routing", () => {
       expect(durableRoute(session + "#reviewer").profileId).toBe("work")
     } finally { await server.closeBackend?.() }
   })
+
+  it("settles an exposed V2 child noncanonical tool failure on Claude without leaking the attempt owner", async () => {
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    process.env.PASSTHROUGH = "1"
+    for (const stream of [false, true]) {
+      const session = `ses_child_exposed_tool_${stream ? "stream" : "nonstream"}`
+      const routeKey = `opencode:${session}#reviewer`
+      const model = "claude-sonnet-5-5"
+      const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+        antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)) } })
+      try {
+        const issuedAt = Math.floor(Date.now() / 1000)
+        const first = await postMessages(server.app, { headers: trustedV2ChildHeaders(session, "msg_first", { issuedAt }), model, stream: false, content: "RATE_LIMIT" })
+        expect(first.status, await first.text()).toBe(200)
+        expect(durableRoute(session + "#reviewer").profileId).toBe("work")
+
+        const messages: readonly TestMessage[] = [
+          { role: "user", content: "unrelated opening" },
+          { role: "assistant", content: [{ type: "text", text: "unrelated reply" }] },
+          { role: "user", content: "next child prompt" },
+        ]
+        noncanonicalToolFailureDirs = new Set(["prof-work"])
+        capturedSdkCalls = []
+        const request = { stream, headers: trustedV2ChildHeaders(session, "msg_next", { issuedAt: issuedAt + 1 }), model, content: messages, tools: readTool }
+        await (await postMessages(server.app, request)).text()
+        expect(lookupPriorityAssignmentResult(routeKey)).toMatchObject({ assignment: { profileId: "work" }, ...settledBlocker })
+        noncanonicalToolFailureDirs = new Set()
+        const calls = capturedSdkCalls.length
+        expect(calls).toBe(1)
+
+        const resent = await postMessages(server.app, request)
+        expect(resent.status).toBe(409)
+        expect(resent.headers.get("x-should-retry")).toBe("false")
+        expect(capturedSdkCalls).toHaveLength(calls)
+
+        const wakeHeaders = trustedV2ChildHeaders(session, "msg_wake", { issuedAt: issuedAt + 1 })
+        delete wakeHeaders["x-meridian-opencode-turn"]
+        const wake = await postMessages(server.app, { model, stream: false, headers: wakeHeaders,
+          content: [...messages, { role: "user", content: "peer message" }] })
+        expect(wake.status, await wake.text()).toBe(200)
+        expect(capturedSdkCalls.slice(calls).map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work"])
+      } finally { await server.closeBackend?.() }
+    }
+  }, 30_000)
 
   it("does not rerun an Opus child prompt that fell through from its assigned Claude account to agy", async () => {
     process.env.MERIDIAN_PROFILE_ORDER = "work,agy-account,personal"
@@ -2840,6 +2905,132 @@ describe("priority routing", () => {
       expect(retained.mappingGeneration).toBe(mapping.generation)
       noncanonicalToolFailureDirs = new Set()
     }
+  }, 20_000)
+
+  const NONCANONICAL_SHAPES = [
+    { stream: false, shape: "nonstream" },
+    { stream: true, shape: "stream-max-turns" },
+    { stream: true, shape: "stream-normal-exit" },
+  ] as const
+  const withheldTerminal = (fragment: string, shape: typeof NONCANONICAL_SHAPES[number]["shape"]): void => {
+    if (shape === "nonstream") noncanonicalToolFailureDirs = new Set([fragment])
+    else noncanonicalToolAfterStartDirs = new Map([[fragment, shape === "stream-max-turns" ? "max_turns" : "normal_exit"]])
+  }
+  const clearWithheldTerminal = (): void => {
+    noncanonicalToolFailureDirs = new Set()
+    noncanonicalToolAfterStartDirs = new Map()
+  }
+  const readTool = [{ name: "read", description: "read a file", input_schema: { type: "object", properties: {} } }]
+  const settledBlocker = { attempt: { blocked: true, ownerToken: null } }
+
+  it("settles an exposed same-profile noncanonical tool failure without leaking the attempt owner", async () => {
+    process.env.PASSTHROUGH = "1"
+
+    for (const { stream, shape } of NONCANONICAL_SHAPES) {
+      const sessionId = `exposed-same-profile-tool-${shape}`
+      const routeKey = `opencode:${sessionId}`
+      const app = createTestApp()
+      const first = await post(app, trustedOpenCodeTurnHeaders(sessionId, "human-1"), OPENING_MESSAGE)
+      expect(first.status).toBe(200)
+      const messages: readonly TestMessage[] = [
+        { role: "user", content: "unrelated opening" },
+        { role: "assistant", content: [{ type: "text", text: "unrelated reply" }] },
+        { role: "user", content: "next human turn" },
+      ]
+      const issuedAt = durableRoute(sessionId).lastHumanTurnIssuedAt
+      withheldTerminal("prof-work", shape)
+      capturedSdkCalls = []
+      const request = { stream, headers: trustedOpenCodeTurnHeaders(sessionId, "human-2", issuedAt + 1), content: messages, tools: readTool }
+
+      const exposed = await (await postMessages(app, request)).text()
+      expect(exposed).toContain("Noncanonical tool terminal withheld before durable priority publication")
+      expect(exposed).not.toContain("Shared session mapping changed")
+      expect(lookupPriorityAssignmentResult(routeKey)).toMatchObject({ assignment: { profileId: "work" }, ...settledBlocker })
+      clearWithheldTerminal()
+      const calls = capturedSdkCalls.length
+      expect(calls).toBe(1)
+
+      const resent = await postMessages(app, request)
+      expect(resent.status).toBe(409)
+      expect(resent.headers.get("x-should-retry")).toBe("false")
+      expect(capturedSdkCalls).toHaveLength(calls)
+
+      const wake = await postMessages(app, { stream: false, headers: unauthenticatedOpenCodeHeaders(sessionId),
+        content: [...messages, { role: "user", content: "background task finished" }] })
+      expect(wake.status).toBe(200)
+      expect(capturedSdkCalls.slice(calls).map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work"])
+    }
+  }, 30_000)
+
+  it("settles an exposed promoted noncanonical tool failure and fences the fallback account", async () => {
+    process.env.MERIDIAN_PRIORITY_FAILBACK = "next-user-turn"
+    process.env.PASSTHROUGH = "1"
+
+    for (const { stream, shape } of NONCANONICAL_SHAPES) {
+      const sessionId = `exposed-promoted-tool-${shape}`
+      const app = createTestApp()
+      await assignToFallback(app, sessionId, "human-1")
+      const fallback = durableRoute(sessionId)
+      withheldTerminal("prof-work", shape)
+      capturedSdkCalls = []
+
+      const exposed = await (await postMessages(app, { stream, headers: trustedOpenCodeTurnHeaders(sessionId, "human-2", fallback.lastHumanTurnIssuedAt + 1),
+        content: CONTINUED_AFTER_PERSONAL, tools: readTool })).text()
+      expect(exposed).toContain("Noncanonical tool terminal withheld before durable priority publication")
+      expect(exposed).not.toContain("Shared session mapping changed")
+      expect(capturedSdkCalls.map(call => call.dir)).toEqual(["/tmp/meridian-test-prof-work"])
+      expect(lookupPriorityAssignmentResult(`opencode:${sessionId}`)).toMatchObject({
+        ...settledBlocker, assignment: { profileId: "personal" },
+      })
+      clearWithheldTerminal()
+      capturedSdkCalls = []
+
+      const wake = await postMessages(app, { stream: false, headers: unauthenticatedOpenCodeHeaders(sessionId),
+        content: [...CONTINUED_AFTER_PERSONAL, { role: "user", content: "background task finished" }] })
+      expect(wake.status).toBe(409)
+      expect(capturedSdkCalls).toEqual([])
+
+      const newer = await postMessages(app, { stream: false, headers: trustedOpenCodeTurnHeaders(sessionId, "human-3", fallback.lastHumanTurnIssuedAt + 2),
+        content: [...CONTINUED_AFTER_PERSONAL, { role: "assistant", content: "ok" }, { role: "user", content: "a newer human turn" }] })
+      expect(newer.status).toBe(200)
+    }
+  }, 30_000)
+
+  it("releases a durable attempt that failed before any exposure so the same request retries", async () => {
+    for (const stream of [false, true]) {
+      const sessionId = `pre-exposure-release-${stream ? "stream" : "nonstream"}`
+      const app = createTestApp()
+      failureMessage = "Claude Code returned an error result: You're out of usage credits. This is only a documentation example, account healthy."
+      failingDirs.add("prof-work")
+      const request = { stream, headers: trustedOpenCodeTurnHeaders(sessionId, "human-1"), content: "retry me" }
+
+      const failed = await postMessages(app, request)
+      await failed.text()
+      expect(failed.status === 500 || stream).toBe(true)
+      const route = lookupPriorityAssignmentResult(`opencode:${sessionId}`)
+      if (route.status === "error") throw route.error
+      expect(route.attempt).toBeUndefined()
+
+      failingDirs.clear()
+      failureMessage = DEFAULT_FAILURE
+      const retried = await postMessages(app, request)
+      expect(retried.status).toBe(200)
+      await retried.text()
+    }
+  }, 30_000)
+
+  it("settles a mid-stream exposed failure as a blocker without leaking the attempt owner", async () => {
+    process.env.MERIDIAN_PRIORITY_FAILBACK = "next-user-turn"
+    const sessionId = "exposed-mid-stream-error"
+    const app = createTestApp()
+    await assignToFallback(app, sessionId, "human-1")
+    const fallback = durableRoute(sessionId)
+    failAfterContentDirs.add("prof-personal")
+
+    const response = await postStream(app, { headers: trustedOpenCodeTurnHeaders(sessionId, "human-1", fallback.lastHumanTurnIssuedAt),
+      content: TOOL_CONTINUATION })
+    expect(await response.text()).toContain("partial from /tmp/meridian-test-prof-personal")
+    expect(lookupPriorityAssignmentResult(`opencode:${sessionId}`)).toMatchObject(settledBlocker)
   }, 20_000)
 
   it("rolls a late published promotion back to fallback when the client cancels", async () => {
