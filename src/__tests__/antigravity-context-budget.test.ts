@@ -328,6 +328,39 @@ describe("Antigravity context budgeting", () => {
     })
   }
 
+  for (const mode of ["unknown-tool", "unknown-tool-only"] as const) {
+    it(`tolerates a pre-hook unknown-tool validation rejection during history loading (${mode}) when audit proves zero allowed actions`, async () => {
+      process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+      const { send, steps } = await fixture(mode)
+      const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("SKIP_TOOLS CURRENT_TAIL")])
+      expect(result.status).toBe(200)
+      const reply = await result.json() as { content: { type: string; text: string }[] }
+      expect(reply.content).toEqual([{ type: "text", text: "READY" }])
+      expect((await steps()).length).toBeGreaterThan(1)
+    })
+  }
+
+  for (const mode of [
+    "unknown-tool-with-output",
+    "unknown-tool-mismatched-name",
+    "unknown-tool-runtime-error",
+    "unknown-tool-different-step-index",
+    "unknown-tool-audit-allowed",
+  ] as const) {
+    it(`fails closed on ${mode} during history loading`, async () => {
+      process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+      const { send, steps } = await fixture(mode)
+      const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("SKIP_TOOLS CURRENT_TAIL")])
+      expect(result.status).toBe(502)
+      expect(result.headers.get("x-should-retry")).toBe("false")
+      const body = await result.json() as { error: { type: string; message: string } }
+      expect(body.error.type).toBe("invalid_request_error")
+      expect(body.error.message).toContain("step_type=tool")
+      expect(body.error.message).toContain("tool_name=execute")
+      expect(await steps()).toHaveLength(1)
+    })
+  }
+
   for (const mode of ["denied-tool", "race-denied-tool"] as const) {
     it(`tolerates a hook-denied tool attempt during history loading (${mode}) when audit proves zero allowed actions`, async () => {
       process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"

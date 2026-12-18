@@ -51,7 +51,44 @@ async function main(inputPrompt) {
         if (JSON.parse(res.stdout).decision !== 'deny') throw new Error('History loading allowed a client tool')
         return res
       }
-      const result = mode === 'race-denied-tool' ? undefined : runPolicy()
+      const skipDefaultPolicy = mode === 'race-denied-tool' || (mode && mode.startsWith('unknown-tool'))
+      const result = skipDefaultPolicy ? undefined : runPolicy()
+      if (mode === 'unknown-tool' || mode === 'unknown-tool-only' || mode === 'unknown-tool-with-output' || mode === 'unknown-tool-mismatched-name' || mode === 'unknown-tool-runtime-error' || mode === 'unknown-tool-different-step-index' || mode === 'unknown-tool-audit-allowed') {
+        if (mode === 'unknown-tool') {
+          const readRes = spawnSync(process.execPath, ['policy.cjs'], {
+            input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/etc/passwd' } } }),
+            encoding: 'utf8',
+          })
+          if (JSON.parse(readRes.stdout).decision !== 'deny') throw new Error('History loading allowed read_file')
+          emit({ event: 'step_update', step_update: { step_index: contextFrameIndex + 1, step_type: 'tool', tool_name: 'read_file', state: 'ACTIVE' } })
+          emit({ event: 'step_update', step_update: { step_index: contextFrameIndex + 1, step_type: 'tool', tool_name: 'read_file', state: 'ERROR' } })
+        }
+        if (mode === 'unknown-tool-audit-allowed') {
+          appendFileSync('policy-audit.jsonl', JSON.stringify({ name: 'read_file', allowed: true, conversationId: 'conv-audit' }) + '\n')
+        }
+        const execStepIndex = mode === 'unknown-tool' ? contextFrameIndex + 2 : contextFrameIndex + 1
+        emit({ event: 'step_update', step_update: { step_index: execStepIndex, step_type: 'tool', tool_name: 'execute', state: 'ACTIVE' } })
+        const errorStepIndex = mode === 'unknown-tool-different-step-index' ? execStepIndex + 1 : execStepIndex
+        const errorMessage = mode === 'unknown-tool-mismatched-name'
+          ? 'unknown tool: "other" — check spelling'
+          : mode === 'unknown-tool-runtime-error'
+            ? 'command failed: exit status 1'
+            : 'unknown tool: "execute" — check spelling'
+        emit({
+          event: 'step_update',
+          step_update: {
+            step_index: errorStepIndex,
+            step_type: 'tool',
+            tool_name: 'execute',
+            state: 'ERROR',
+            tool_info: {
+              name: 'execute',
+              ...(mode === 'unknown-tool-with-output' ? { output: 'ran' } : {}),
+              error: { type: 'TOOL_ERROR', message: errorMessage },
+            },
+          },
+        })
+      }
       if (mode === 'tool-frame') {
         emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'unaudited_tool', state: 'RUNNING' } })
       }
@@ -87,7 +124,7 @@ async function main(inputPrompt) {
       }
       if (mode !== 'silent') emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'PRIMING_ACK' } })
       emit({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage: { input_tokens: 100, output_tokens: 1, cache_read_tokens: Number(process.env.AGY_FIXTURE_PRIMING_CACHE || 0) } } })
-      return emit({ event: 'result', result: { status: 'SUCCESS', ...(mode === 'denied-tool' || mode === 'race-denied-tool' ? { denied_actions: [{ action: 'mcp' }] } : {}) } })
+      return emit({ event: 'result', result: { status: 'SUCCESS', ...(mode === 'denied-tool' || mode === 'race-denied-tool' || mode === 'unknown-tool' ? { denied_actions: [{ action: 'mcp' }] } : {}) } })
     }
     if (prompt.startsWith('The earlier input steps')) {
       emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'STALE_ACK', step_index: contextFrameIndex - 1 } })

@@ -73,7 +73,7 @@ const exec = promisify(execFile)
 const envelope = z.object({
   event: z.string(), conversation_id: z.string().optional(),
   init: z.object({ agent: z.string().optional() }).optional(),
-  step_update: z.object({ step_type: z.string().optional(), step_index: z.number().int().nonnegative().optional(), conversation_id: z.string().optional(), tool_name: z.string().optional(), state: z.string().optional(), text_delta: z.string().optional(), usage: z.object({ input_tokens: z.number().optional(), output_tokens: z.number().optional(), cache_read_tokens: z.number().optional() }).optional() }).optional(),
+  step_update: z.object({ step_type: z.string().optional(), step_index: z.number().int().nonnegative().optional(), conversation_id: z.string().optional(), tool_name: z.string().optional(), state: z.string().optional(), text_delta: z.string().optional(), usage: z.object({ input_tokens: z.number().optional(), output_tokens: z.number().optional(), cache_read_tokens: z.number().optional() }).optional(), tool_info: z.object({ name: z.string().optional(), output: z.string().optional(), error: z.object({ type: z.string().optional(), message: z.string().optional() }).optional() }).optional() }).optional(),
   result: z.object({ status: z.string(), conversation_id: z.string().optional(), error: z.string().optional(), denied_actions: z.array(z.unknown()).optional(), structured_output: z.unknown().optional() }).optional(),
 })
 const rpcSchema = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number()]).optional(), method: z.string(), params: z.record(z.string(), z.unknown()).optional() })
@@ -136,7 +136,8 @@ export class AntigravityRun {
   private activitySinceReport = false
   private primingUsage = { input: 0, output: 0, cache: 0 }
   private loadingAuditOffset = 0
-  private loadingActionFrames: Array<{ stepType: string; toolName: string; state: string }> = []
+  private loadingActionFrames: Array<{ stepIndex?: number; stepType: string; toolName: string; state: string }> = []
+  private readonly loadingRejectedUnknownTools = new Set<string>()
   private get loadingHistory(): boolean { return this.stepIndex < this.steps.length - 1 }
   private get replayBlocksTools(): boolean { return this.steps.length > 1 && (this.loadingHistory || this.replayInputIndex === undefined) }
   historyUsage(): { input: number; output: number; cache: number } {
@@ -317,6 +318,17 @@ export class AntigravityRun {
       )
     )
   }
+  private isRejectedUnknownLoadingTool(
+    step: NonNullable<z.infer<typeof envelope>["step_update"]>,
+    toolName: string,
+  ): boolean {
+    if (step.step_type !== "tool" || step.state !== "ERROR" || !toolName) return false
+    if (step.tool_info?.output) return false
+    if (step.tool_info?.name !== undefined && step.tool_info.name !== toolName) return false
+    const err = step.tool_info?.error
+    if (!err || err.type !== "TOOL_ERROR") return false
+    return err.message === `unknown tool: ${JSON.stringify(toolName)} — check spelling`
+  }
   private beginTurn(): void {
     clearTimeout(this.timer)
     clearTimeout(this.absoluteTimer)
@@ -439,7 +451,10 @@ export class AntigravityRun {
                   throw new Error(`Antigravity attempted an action while loading history (step_type=${step.step_type}, tool_name=${toolName || "unknown"}, state=${state})`)
                 }
               } else {
-                this.loadingActionFrames.push({ stepType: step.step_type, toolName, state })
+                this.loadingActionFrames.push({ stepIndex: step.step_index, stepType: step.step_type, toolName, state })
+                if (step.step_index !== undefined && this.isRejectedUnknownLoadingTool(step, toolName)) {
+                  this.loadingRejectedUnknownTools.add(`${step.step_index}:${toolName}`)
+                }
               }
               console.warn("[antigravity] Denied action during history loading", {
                 runId: this.id,
@@ -447,6 +462,7 @@ export class AntigravityRun {
                 stepType: step.step_type,
                 toolName: step.tool_name,
                 state,
+                ...(step.tool_info?.error?.message ? { toolError: step.tool_info.error.message.slice(0, 200) } : {}),
               })
             }
             if (usage) {
@@ -463,7 +479,10 @@ export class AntigravityRun {
                   : "Antigravity attempted an action while loading history")
               }
               for (const frame of this.loadingActionFrames) {
-                if (!this.isDeniedLoadingAction(auditEntries, frame.toolName)) {
+                const rejectedUnknown = frame.stepType === "tool" &&
+                  frame.stepIndex !== undefined &&
+                  this.loadingRejectedUnknownTools.has(`${frame.stepIndex}:${frame.toolName}`)
+                if (!this.isDeniedLoadingAction(auditEntries, frame.toolName) && !rejectedUnknown) {
                   throw new Error(`Antigravity attempted an action while loading history (step_type=${frame.stepType}, tool_name=${frame.toolName || "unknown"}, state=${frame.state})`)
                 }
               }
@@ -483,6 +502,7 @@ export class AntigravityRun {
               this.replayInputIndex = undefined
               this.loadingAuditOffset = auditEntries.length
               this.loadingActionFrames = []
+              this.loadingRejectedUnknownTools.clear()
               this.writeReplayStep()
             }
             return
