@@ -15,7 +15,7 @@ export interface AgHistoryLimits {
 export function agContextBudget(model: string): number {
   if (model === 'claude-sonnet-4-6' || model === 'claude-opus-4-6-thinking') return 230_000
   if (model === 'gpt-oss-120b-medium') return 120_000
-  if (/^gemini-(?:4|3\.8|pro-orchestrator)(?:$|-)/.test(model)) return 1_016_000
+  if (/^gemini-(?:4|3\.8|helium|pro-orchestrator)(?:$|-)/.test(model)) return 1_016_000
   if (/^claude-(?:opus|sonnet)-5-5(?:$|-)/.test(model)) return 968_000
   return 480_000
 }

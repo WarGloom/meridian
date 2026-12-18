@@ -235,8 +235,9 @@ directories. Meridian does not edit or garbage-collect those private records.
 `claude-sonnet-4-6` and `claude-opus-4-6-thinking` use 230,000 tokens.
 The context safety budget is selected before cold replay and continuation based
 on measured ACP windows (`agy 1.5.28`): Gemini routes (`gemini-4-*`,
-`gemini-3.8-*`, `gemini-pro-orchestrator*`) default to 1,016,000 tokens below
-their 1,048,576-token window; Claude 5.5 (`claude-opus-5-5*`,
+`gemini-3.8-*`, `gemini-helium*`, `gemini-pro-orchestrator*`) default to 1,016,000
+tokens below their 1,048,576-token window (`gemini-helium*` uses the documented
+window, not a measured one); Claude 5.5 (`claude-opus-5-5*`,
 `claude-sonnet-5-5*`) defaults to 968,000 tokens below its 1,000,000-token
 window; `gpt-oss-120b-medium` defaults to 120,000 tokens below its 131,072-token
 window; unrecognized model IDs keep a 480,000-token conservative fallback. An

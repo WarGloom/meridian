@@ -13,6 +13,8 @@ describe('Antigravity per-model context budget', () => {
     expect(agContextBudget('claude-opus-5-5')).toBe(968_000)
     expect(agContextBudget('claude-sonnet-5-5-low')).toBe(968_000)
     expect(agContextBudget('gemini-4-hydrogen-xhigh')).toBe(1_016_000)
+    expect(agContextBudget('gemini-helium-medium')).toBe(1_016_000)
+    expect(agContextBudget('gemini-helium-xhigh')).toBe(1_016_000)
     expect(agContextBudget('gemini-4-argon-low')).toBe(1_016_000)
     expect(agContextBudget('gemini-new-model')).toBe(480_000)
     expect(agContextBudget('claude-sonnet-4-6')).toBe(230_000)

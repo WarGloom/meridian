@@ -350,7 +350,7 @@ text over 600,000 UTF-8 bytes returns a non-retryable 400. This is Meridian's
 bound, not a measured CLI limit. Requests without system text render as before.
 
 Measured per-family context budgets derived from `agy 1.5.28` ACP windows:
-- Gemini (`gemini-4-*`, `gemini-3.8-*`, `gemini-pro-orchestrator*`): 1,016,000 estimated tokens (from 1,048,576 ACP window).
+- Gemini (`gemini-4-*`, `gemini-3.8-*`, `gemini-helium*`, `gemini-pro-orchestrator*`): 1,016,000 estimated tokens (from 1,048,576 ACP window; `gemini-helium*` uses the documented 1,048,576-token window, not a measured one).
 - Claude 5.5 (`claude-opus-5-5*`, `claude-sonnet-5-5*`): 968,000 estimated tokens (from 1,000,000 ACP window).
 - `gpt-oss-120b-medium`: 120,000 estimated tokens (from 131,072 ACP window).
 - `claude-sonnet-4-6` and `claude-opus-4-6-thinking`: 230,000 estimated tokens.
