@@ -441,12 +441,60 @@ describe("plugin/meridian-v2.ts trusted routing attestation", () => {
       { id: "msg_human", type: "user", time: { created: Date.now() } },
       { id: "msg_assistant", type: "assistant" },
     ])).toBe("msg_human")
-    for (const type of ["synthetic", "compaction", "skill", "shell", "system", "unknown"]) {
+    for (const type of ["compaction", "skill", "shell", "system", "unknown"]) {
       expect(findLatestV2HumanMessageId([
         { id: "msg_human", type: "user", time: { created: Date.now() } },
         { id: `msg_${type}`, type },
       ])).toBeUndefined()
     }
+    // Trailing synthetic entries right after a user message belong to that human turn's loop,
+    // including across tool-loop continuations, unless an assistant entry lies between them.
+    expect(findLatestV2HumanMessageId([
+      { id: "msg_human", type: "user", time: { created: Date.now() } },
+      { id: "msg_synth", type: "synthetic" },
+    ])).toBe("msg_human")
+    expect(findLatestV2HumanMessageId([
+      { id: "msg_human", type: "user", time: { created: Date.now() } },
+      { id: "msg_synth_1", type: "synthetic" },
+      { id: "msg_synth_2", type: "synthetic" },
+    ])).toBe("msg_human")
+    expect(findLatestV2HumanMessageId([
+      { id: "msg_human", type: "user", time: { created: Date.now() } },
+      { id: "msg_synth", type: "synthetic" },
+      { id: "msg_assistant", type: "assistant" },
+    ])).toBe("msg_human")
+    expect(findLatestV2HumanMessageId([
+      { id: "msg_human", type: "user", time: { created: Date.now() } },
+      { id: "msg_switch", type: "model-switched" },
+      { id: "msg_synth", type: "synthetic" },
+    ])).toBe("msg_human")
+    expect(findLatestV2HumanMessageId([
+      { id: "msg_human", type: "user", time: { created: Date.now() } },
+      { id: "msg_assistant", type: "assistant" },
+      { id: "msg_synth", type: "synthetic" },
+    ])).toBeUndefined()
+    expect(findLatestV2HumanMessageId([
+      { id: "msg_human", type: "user", time: { created: Date.now() } },
+      { id: "msg_assistant_1", type: "assistant" },
+      { id: "msg_synth", type: "synthetic" },
+      { id: "msg_assistant_2", type: "assistant" },
+    ])).toBeUndefined()
+    expect(findLatestV2HumanMessageId([
+      { id: "msg_human", type: "user", time: { created: Date.now() } },
+      { id: "msg_synth_1", type: "synthetic" },
+      { id: "msg_assistant", type: "assistant" },
+      { id: "msg_synth_2", type: "synthetic" },
+    ])).toBeUndefined()
+    expect(findLatestV2HumanMessageId([
+      { id: "msg_human", type: "user", time: { created: Date.now() } },
+      { id: "msg_system", type: "system" },
+      { id: "msg_synth", type: "synthetic" },
+    ])).toBeUndefined()
+    expect(findLatestV2HumanMessageId([
+      { id: "msg_human", type: "user", time: { created: Date.now() } },
+      { id: "msg_synth", type: "synthetic" },
+      { id: "msg_system", type: "system" },
+    ])).toBeUndefined()
     expect(findLatestV2HumanMessageId(new Array(2_049).fill({ id: "msg_human", type: "user", time: { created: Date.now() } })))
       .toBeUndefined()
   })
@@ -500,6 +548,40 @@ describe("plugin/meridian-v2.ts trusted routing attestation", () => {
       expect(attestation?.issuedAt).toBe(Math.floor(createdAt / 1000))
       expect(hooks.sessionLookups).toEqual(["ses_real"])
       expect(hooks.contextLookups).toEqual(["ses_real"])
+    } finally {
+      await hooks.cleanup()
+      if (saved === undefined) delete process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY
+      else process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = saved
+    }
+  })
+
+  test("signs a human turn followed by trailing synthetic entries before any assistant reply", async () => {
+    const saved = process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY
+    process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = key.toString("base64url")
+    const createdAt = Date.now()
+    const hooks = await installHooks({
+      traits: { build: { mode: "primary", hidden: false } },
+      sessionInfo: { id: "ses_real" },
+      contextMessages: [
+        { id: "msg_human", type: "user", time: { created: createdAt } },
+        { id: "msg_subagent_result", type: "synthetic" },
+      ],
+    })
+    try {
+      const request = new Request("http://127.0.0.1/v1/messages")
+      await hooks.http()({
+        sessionID: "ses_real",
+        agent: "build",
+        model: { providerID: "anthropic" },
+        request,
+      })
+      const attestation = verifyPriorityAttestation(
+        request.headers.get(PRIORITY_ATTESTATION_HEADER) ?? undefined,
+        key,
+      )
+      expect(attestation?.sessionId).toBe("ses_real")
+      expect(attestation?.agentId).toBe("build")
+      expect(attestation?.issuedAt).toBe(Math.floor(createdAt / 1000))
     } finally {
       await hooks.cleanup()
       if (saved === undefined) delete process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY
@@ -658,6 +740,15 @@ describe("plugin/meridian-v2.ts trusted routing attestation", () => {
       { agent: "build", traits: { mode: "all", hidden: false }, sessionInfo: { id: "ses_real", parentID: "ses_parent" }, kind: "compaction" },
       { agent: "build", traits: { mode: "primary", hidden: false }, sessionInfo: { id: "ses_real", fork: { sessionID: "ses_parent" } } },
       { agent: "build", traits: { mode: "primary", hidden: false }, messages: [{ id: "msg_synthetic", type: "synthetic" }] },
+      { agent: "build", traits: { mode: "primary", hidden: false }, messages: [
+        { id: "msg_human", type: "user", time: { created: Date.now() } },
+        { id: "msg_assistant", type: "assistant" },
+        { id: "msg_synthetic", type: "synthetic" },
+      ] },
+      { agent: "general", traits: { mode: "subagent", hidden: false }, sessionInfo: { id: "ses_real", parentID: "ses_parent" }, messages: [
+        { id: "msg_delegated", type: "user", time: { created: Date.now() } },
+        { id: "msg_wake", type: "synthetic" },
+      ] },
       { agent: "build", traits: { mode: "primary", hidden: false }, pinned: true },
       { agent: "general", traits: { mode: "subagent", hidden: true }, sessionInfo: { id: "ses_real", parentID: "ses_parent" } },
       { agent: "general", traits: { mode: "subagent", hidden: false }, sessionInfo: { id: "ses_real", parentID: "ses_parent", fork: { sessionID: "ses_sibling" } } },

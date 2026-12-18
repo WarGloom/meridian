@@ -1,7 +1,7 @@
 import { BOOKKEEPING_FILENAME } from "../proxy/session/bookkeeping/database"
 import { sqliteSessionStoreBackend } from "../proxy/session/bookkeeping/sqliteStoreBackend"
-import { agyAssignmentKey } from "../proxy/session/bookkeeping/legacyCodec"
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { agyAssignmentKey, PRIORITY_BLOCKER_TTL_MS } from "../proxy/session/bookkeeping/legacyCodec"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import { setupStoreBackend, teardownStoreBackend, legacyStoreOnly, sqliteStoreTest } from "./fixtures/bookkeeping-store-backend"
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -16,6 +16,7 @@ import {
   lookupSharedSession,
   lookupSharedSessionResult,
   parseStoreDocument,
+  pruneExpiredPriorityBlockers,
   readSessionStoreSnapshot,
   readSessionStoreGenerationSnapshot,
   releasePriorityAttempt,
@@ -1405,6 +1406,52 @@ describe("durable priority route publication", () => {
       publishLegacyFixture(path, raw)
       expect(lookupPriorityAssignmentResult("strict-rollback").status).toBe("error")
       expect(readFileSync(path, "utf8")).toBe(raw)
+    }
+  })
+
+  splitStoreContract("expires settled blockers past TTL on both sweep and fresh claim without touching owned or fresh rows", async () => {
+    let now = 1_900_000_000_000
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      const staleRoute = lookupPriorityAssignmentResult("expired-route")
+      const freshRoute = lookupPriorityAssignmentResult("fresh-route")
+      const ownedRoute = lookupPriorityAssignmentResult("owned-route")
+      const claimRoute = lookupPriorityAssignmentResult("claim-route")
+      if (staleRoute.status === "error" || freshRoute.status === "error"
+        || ownedRoute.status === "error" || claimRoute.status === "error") throw new Error("lookup failed")
+      const staleClaim = await claimPriorityAttempt({ routeKey: "expired-route", expectedAssignmentGeneration: staleRoute.generation,
+        turn: { turnId: HUMAN_A, issuedAt: 1_900_000_000 } })
+      const ownedClaim = await claimPriorityAttempt({ routeKey: "owned-route", expectedAssignmentGeneration: ownedRoute.generation,
+        turn: { turnId: HUMAN_B, issuedAt: 1_900_000_000 } })
+      const claimOver = await claimPriorityAttempt({ routeKey: "claim-route", expectedAssignmentGeneration: claimRoute.generation,
+        turn: { turnId: HUMAN_C, issuedAt: 1_900_000_000 } })
+      if (!staleClaim || !ownedClaim || !claimOver) throw new Error("seed claim failed")
+      expect(await blockPriorityAttempt("expired-route", staleClaim.ownerToken)).toBe(true)
+      expect(await blockPriorityAttempt("claim-route", claimOver.ownerToken)).toBe(true)
+
+      now += 10_000
+      const freshClaim = await claimPriorityAttempt({ routeKey: "fresh-route", expectedAssignmentGeneration: freshRoute.generation,
+        turn: { turnId: HUMAN_A, issuedAt: 1_900_000_010 } })
+      if (!freshClaim) throw new Error("fresh claim failed")
+      expect(await blockPriorityAttempt("fresh-route", freshClaim.ownerToken)).toBe(true)
+
+      now = 1_900_000_000_000 + PRIORITY_BLOCKER_TTL_MS + 1
+      const admitted = await claimPriorityAttempt({ routeKey: "claim-route", expectedAssignmentGeneration: claimRoute.generation })
+      expect(admitted).not.toBe(false)
+      if (!admitted) return
+      expect(await releasePriorityAttempt("claim-route", admitted.ownerToken)).toBe(true)
+      const afterClaim = lookupPriorityAssignmentResult("claim-route")
+      expect(afterClaim.status !== "error" && afterClaim.attempt).toBeUndefined()
+
+      expect(await pruneExpiredPriorityBlockers(PRIORITY_BLOCKER_TTL_MS, now)).toBe(1)
+      const afterStale = lookupPriorityAssignmentResult("expired-route")
+      const afterFresh = lookupPriorityAssignmentResult("fresh-route")
+      const afterOwned = lookupPriorityAssignmentResult("owned-route")
+      expect(afterStale.status !== "error" && afterStale.attempt).toBeUndefined()
+      expect(afterFresh.status !== "error" && afterFresh.attempt).toMatchObject({ blocked: true, ownerToken: null })
+      expect(afterOwned.status !== "error" && afterOwned.attempt).toMatchObject({ blocked: false, ownerToken: ownedClaim.ownerToken })
+    } finally {
+      clock.mockRestore()
     }
   })
 

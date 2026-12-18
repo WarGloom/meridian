@@ -579,8 +579,11 @@ function hasV2Parent(sessionID: string, parentID: unknown): boolean {
 /**
  * Find the exact host message ID that initiated the active model loop.
  * Assistant/tool steps and selection records belong to the current loop and
- * are skipped. Other initiators fail closed, except a child's completed
- * automatic textual checkpoint at the start of the rewritten history.
+ * are skipped. For human turns, trailing synthetic entries appended after the
+ * user message with no intervening assistant entry still attest that user
+ * message; synthetic entries after an assistant entry fail closed. Other
+ * initiators fail closed, except a child's completed automatic textual
+ * checkpoint at the start of the rewritten history.
  */
 type V2Prompt = { readonly id: string; readonly issuedAt: number; readonly progressAt?: number; readonly checkpointSummary?: string }
 
@@ -589,9 +592,17 @@ function findLatestV2Prompt(value: unknown, kind: "human" | "child" = "human"): 
   let promptSkillOwner: string | undefined
   let instructionNotice = false
   let checkpointOnly = false
+  let trailingSynthetic = false
   for (let index = value.length - 1; index >= 0; index -= 1) {
     const message = value[index]
     if (!isRecord(message) || typeof message.type !== "string") return undefined
+    if (kind === "human") {
+      if (message.type === "synthetic") {
+        trailingSynthetic = true
+        continue
+      }
+      if (message.type === "assistant" && trailingSynthetic) return undefined
+    }
     if (kind === "child") {
       if (message.type === "synthetic") {
         checkpointOnly = true

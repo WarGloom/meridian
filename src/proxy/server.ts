@@ -305,7 +305,7 @@ import {
   type TokenUsage,
 } from "./session/lineage"
 import { getConversationFingerprint, getPriorityAssignmentKey } from "./session/fingerprint"
-import { CHILD_PRIORITY_PROGRESS_BASE, humanPriorityTurnIssuedAt, isAgyAssignmentKey, supersedesPriorityAttempt } from "./session/bookkeeping/legacyCodec"
+import { CHILD_PRIORITY_PROGRESS_BASE, humanPriorityTurnIssuedAt, isAgyAssignmentKey, isSettledPriorityBlockerExpired, supersedesPriorityAttempt } from "./session/bookkeeping/legacyCodec"
 // Re-export for backwards compatibility (existing tests import from here)
 
 import {
@@ -364,6 +364,7 @@ import {
   claimPriorityAttempt,
   releasePriorityAttempt,
   blockPriorityAttempt,
+  pruneExpiredPriorityBlockers,
   decodeAgyPriorityAssignment,
   storeAgyPriorityAssignment,
   finalizeSharedSessionAndPriorityAssignment,
@@ -1293,10 +1294,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
+  const expirePriorityBlockers = async (): Promise<void> => {
+    try {
+      const expired = await admitSessionStoreWrite(() => pruneExpiredPriorityBlockers(), sessionGcOptions)
+      if (expired > 0) claudeLog("priority.blockers_expired", { expired })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      claudeLog("priority.blocker_expiry_failed", { error: message })
+    }
+  }
+
   const sweepSessionGc = (): Promise<void> => {
     if (sessionGcRunning) return sessionGcRunning
     sessionGcRunning = (async () => {
       if (profileCopyPruningEnabled) await pruneSupersededProfileCopies()
+      await expirePriorityBlockers()
       // New draining sweeps start at the shutdown cap; maxRemainingDeletes
       // also lowers an existing sweep that close() joins. No deletion is
       // abandoned. The next process deletes what the bounded sweep leaves.
@@ -4066,6 +4078,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const combinedAgy = routeKey && combinedOwner ? decodeAgyPriorityAssignment(routeKey, combinedOwner) : undefined
         if (combinedRoute?.status === "error") return c.json({ type: "error", error: { type: "overloaded_error", message: "Durable priority routing state is unavailable" } }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
         const agyAttemptFenced = (owner: { lastHumanTurnIssuedAt: number }, route: typeof combinedRoute) => !!route?.attempt
+          && !isSettledPriorityBlockerExpired(route.attempt)
           && !supersedesPriorityAttempt(owner.lastHumanTurnIssuedAt, route.attempt, trustedTurn)
         if (combinedAgy && combinedOwner && agyAttemptFenced(combinedOwner, combinedRoute)) return agyConflict()
         if (isPoolRouting(routingMode) && !options.forcedProfileId && !pin) {
@@ -4090,7 +4103,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 return returned.size === resultIds.length && callIds.length === resultIds.length
                   && new Set(callIds).size === returned.size && callIds.every(id => id !== undefined && returned.has(id))
               })()
-            let replayStandaloneAgy = completeAgyBatch && !storedAgy && routeResult !== undefined && !routeResult.attempt
+            let replayStandaloneAgy = completeAgyBatch && !storedAgy && routeResult !== undefined
+              && (!routeResult.attempt || isSettledPriorityBlockerExpired(routeResult.attempt))
             if ((storedAgy && stored && agyAttemptFenced(stored, routeResult)) || (agyResults && !replayStandaloneAgy && (!storedAgy || !antigravity))) return agyConflict()
             const storedTime = stored?.lastHumanTurnIssuedAt ?? 0
             const childPoolTurn = childTurn && humanPriorityTurnIssuedAt(storedTime) === 0
@@ -4228,7 +4242,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // resume the account it exposed on, if that is the route's
                   // account (see profiles-routing spec). Anything else waits
                   // for a newer human turn.
-                  const blocker = routeResult.attempt
+                  const blocker = routeResult.attempt && !isSettledPriorityBlockerExpired(routeResult.attempt)
+                    ? routeResult.attempt : undefined
                   if (blocker && !supersedesPriorityAttempt(routeResult.assignment.lastHumanTurnIssuedAt, blocker, trustedTurn)) {
                     promotionTurn = undefined
                     if (!storedAgy && blocker.ownerToken === null) {
@@ -4253,7 +4268,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     }
                     durableRoute = { ...durableRoute, forceFreshReplay: true }
                   }
-                } else if (routeResult.attempt && !supersedesPriorityAttempt(undefined, routeResult.attempt, trustedTurn)) {
+                } else if (routeResult.attempt && !isSettledPriorityBlockerExpired(routeResult.attempt)
+                  && !supersedesPriorityAttempt(undefined, routeResult.attempt, trustedTurn)) {
                   // An absent route can still carry a durable uncertain-attempt
                   // blocker and has no retained account to resume. Missing,
                   // invalid, same or older identity cannot bypass it; only a
@@ -4331,7 +4347,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // until that account refuses it before any output; then, if no
               // blocker fences the route, it fails over like a signed turn.
               // Meridian's own refusal is the authority, not the client's word.
-              const unsignedFailover = retainOnlyProfile !== undefined && !routeResult?.attempt
+              const unsignedFailover = retainOnlyProfile !== undefined
+                && (!routeResult?.attempt || isSettledPriorityBlockerExpired(routeResult.attempt))
               // Only a known refusal (a bench) moves it up front; a weekly-reserve
               // hold or Extra Usage still leaves retain-only work where it is.
               const retainedServes = retainOnlyProfile !== undefined && order.includes(retainOnlyProfile) && !benched(retainOnlyProfile)

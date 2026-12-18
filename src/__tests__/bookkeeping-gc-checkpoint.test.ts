@@ -34,11 +34,11 @@ function sweepHarness(
   const limits = resolveSessionGcLimits((_name, fallback) => fallback, 600_000)
   const create = new Function("runSessionGc", "checkpointProxyBookkeeping", "collectSessionGcPins", "sessionGcOptions",
     "draining", "sessionGcLimits",
-    "profileCopyPruningEnabled", "pruneSupersededProfileCopies", "sessionDeletionOwner",
+    "profileCopyPruningEnabled", "pruneSupersededProfileCopies", "expirePriorityBlockers", "sessionDeletionOwner",
     "claudeLog", "plog", "SessionLifecycleLockError", "SessionLifecycleQueueCapacityError", "SessionLifecycleQueueStalledError", "BookkeepingBusyError",
     code + "return sweep;")
   const sweep: () => Promise<void> = create(run, checkpoint, () => [], { maxDeletesPerRun: limits.maxDeletesPerRun },
-    draining, limits, false, async () => {}, new SessionDeletionCleanupOwner(),
+    draining, limits, false, async () => {}, async () => {}, new SessionDeletionCleanupOwner(),
     (name: string, data: Record<string, unknown>) => rows.push({ name, data }),
     (message: string) => warnings.push(message),
     SessionLifecycleLockError, SessionLifecycleQueueCapacityError, SessionLifecycleQueueStalledError, BookkeepingBusyError)

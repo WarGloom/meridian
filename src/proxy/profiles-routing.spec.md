@@ -150,13 +150,18 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   settles also settles as `"block"`; settlement reads that state itself, not
   the state when the error frame was sent.
 - **A durable attempt blocker fences the blocked request, not the
-  conversation.** The blocker exists so that a request that produced output
-  or ran a tool never runs again, on another account or on the same one. It
-  used to stop every request without a strictly newer attested human turn.
-  OpenCode internal work (background-task wakes, restart notices, a human
-  message followed by synthetic ones) never carries such a turn, so one
-  dropped stream left the conversation answering retryable 503s until a person
-  typed. When this process blocks an attempt, it keeps the blocker's
+  conversation.** The blocker exists to prevent automatic replay of an exposed
+  request — a request that produced output or ran a tool never runs again, on
+  another account or on the same one. It used to stop every request without a
+  strictly newer attested human turn. OpenCode internal work (background-task
+  wakes after an assistant reply, restart notices) never carries such a turn,
+  so one dropped stream left the conversation answering retryable 503s until a
+  person typed. In OpenCode V2, a human message followed only by trailing
+  `synthetic` entries with no `assistant` entry between them is still
+  attested as that human turn (so a subagent result appended before the model
+  loop starts does not strip the human attestation); if an `assistant` entry
+  lies between the `user` message and the `synthetic` entries, the loop was
+  started by the synthetic entry alone and still fails closed. When this process blocks an attempt, it keeps the blocker's
   generation, the account the attempt exposed on and the blocked request's
   message hashes. A later request that cannot supersede the blocker runs
   retain-only when all of these hold: that evidence matches the current
@@ -174,6 +179,16 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   same 409. agy-owned routes never take retain-only claims; a strictly newer
   trusted human turn supersedes their blocker as on Claude routes, where
   formerly any agy blocker rejected every later request.
+- **Settled blockers expire after 30 minutes.** A blocker protects against
+  automatic replay of an exposed request; 30 minutes (`PRIORITY_BLOCKER_TTL_MS`)
+  exceeds every automatic client retry window and first-progress watchdog.
+  A settled blocker (`blocked = 1`, `owner_token` null) whose `updated_at`
+  is older than 30 minutes expires: the session GC sweep deletes the row and
+  advances its `priority-attempt:<route>` fence slot, and the request path
+  and `claimPriorityAttempt` ignore an expired settled blocker before the
+  sweep runs so a request on that route (including child sessions and
+  post-restart routes) is admitted as a new attempt. Owned (`owner_token`
+  non-null) or unblocked attempts never expire.
 - **An owner token left by a dead process becomes a blocker.** A request
   holds its session's in-process and cross-process turn leases before it
   routes, so no other turn of that session runs anywhere meanwhile. If such a

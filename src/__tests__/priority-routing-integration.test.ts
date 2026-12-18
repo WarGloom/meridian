@@ -2790,6 +2790,67 @@ describe("priority routing", () => {
     expect(newer.status).toBe(200)
   })
 
+  it("expires settled blockers past TTL on both the request path and session GC sweep", async () => {
+    const { PRIORITY_BLOCKER_TTL_MS } = await import("../proxy/session/bookkeeping/legacyCodec")
+    const { claimPriorityAttempt, blockPriorityAttempt, getSessionStoreDir, setSessionStoreDir } = await import("../proxy/sessionStore")
+    const { spyOn } = await import("bun:test")
+    const previousStoreDir = getSessionStoreDir()
+    const isolatedStoreDir = mkdtempSync(join(tmpdir(), "meridian-blocker-expiry-"))
+    setSessionStoreDir(isolatedStoreDir)
+    const proxy = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    const sessionA = "blocked-route-expiry-request"
+    const routeA = `opencode:${sessionA}`
+    const routeB = "opencode:blocked-route-expiry-sweep"
+    let clock: { mockRestore(): void } | undefined
+    try {
+      await assignToFallback(proxy.app, sessionA, "human-1")
+      const baseNow = Date.now()
+      let now = baseNow
+      clock = spyOn(Date, "now").mockImplementation(() => now)
+      const beforeA = lookupPriorityAssignmentResult(routeA)
+      const beforeB = lookupPriorityAssignmentResult(routeB)
+      if (beforeA.status === "error" || beforeB.status === "error") throw new Error("lookup failed")
+      const claimA = await claimPriorityAttempt({ routeKey: routeA, expectedAssignmentGeneration: beforeA.generation })
+      if (!claimA) throw new Error("seed claim A failed")
+      expect(await blockPriorityAttempt(routeA, claimA.ownerToken)).toBe(true)
+
+      now = baseNow + 1000
+      const claimB = await claimPriorityAttempt({ routeKey: routeB, expectedAssignmentGeneration: beforeB.generation })
+      if (!claimB) throw new Error("seed claim B failed")
+      expect(await blockPriorityAttempt(routeB, claimB.ownerToken)).toBe(true)
+
+      // Before TTL, an unattested request on routeA (with no in-memory evidence, as after restart) gets 409.
+      capturedSdkCalls = []
+      const refused = await postMessages(proxy.app, { stream: false, headers: unauthenticatedOpenCodeHeaders(sessionA),
+        content: CONTINUED_AFTER_PERSONAL })
+      expect(refused.status).toBe(409)
+      expect(refused.headers.get("x-should-retry")).toBe("false")
+      expect(capturedSdkCalls).toEqual([])
+
+      // Past routeA's TTL (while routeB is still within TTL), the request path admits routeA before any sweep runs.
+      now = baseNow + PRIORITY_BLOCKER_TTL_MS + 1
+      const admitted = await postMessages(proxy.app, { stream: false, headers: unauthenticatedOpenCodeHeaders(sessionA),
+        content: CONTINUED_AFTER_PERSONAL })
+      expect(admitted.status).toBe(200)
+      const clearedA = lookupPriorityAssignmentResult(routeA)
+      expect(clearedA.status !== "error" && clearedA.attempt).toBeUndefined()
+
+      // Drain any opportunistic sweep triggered by routeA's commit; routeB is still within TTL so it must survive.
+      await proxy.sweepSessionGc?.()
+      const beforeSweepB = lookupPriorityAssignmentResult(routeB)
+      expect(beforeSweepB.status !== "error" && beforeSweepB.attempt?.blocked).toBe(true)
+      now = baseNow + 1000 + PRIORITY_BLOCKER_TTL_MS + 1
+      await proxy.sweepSessionGc?.()
+      const afterSweepB = lookupPriorityAssignmentResult(routeB)
+      expect(afterSweepB.status !== "error" && afterSweepB.attempt).toBeUndefined()
+    } finally {
+      clock?.mockRestore()
+      await proxy.closeBackend?.()
+      setSessionStoreDir(previousStoreDir)
+      rmSync(isolatedStoreDir, { recursive: true, force: true })
+    }
+  })
+
   it.each([false, true])("fails unsigned work over when the retained account refuses it before any output (stream=%s)", async stream => {
     const sessionId = `unsigned-quota-failover-${stream}`
     const app = createTestApp()

@@ -121,6 +121,20 @@ export function humanPriorityTurnIssuedAt(stored: number): number {
 }
 
 /**
+ * Settled priority-attempt blockers expire after 30 minutes (longer than any
+ * automatic client retry or first-progress watchdog).
+ */
+export const PRIORITY_BLOCKER_TTL_MS = 30 * 60 * 1000
+
+export function isSettledPriorityBlockerExpired(
+  attempt: Pick<DurablePriorityAttempt, "blocked" | "ownerToken" | "updatedAt">,
+  nowMs: number = Date.now(),
+  maxAgeMs: number = PRIORITY_BLOCKER_TTL_MS,
+): boolean {
+  return attempt.blocked && attempt.ownerToken === null && nowMs - attempt.updatedAt > maxAgeMs
+}
+
+/**
  * A durable attempt row fences its route until a strictly newer trusted human
  * turn supersedes it. Both stores and the router share this one rule.
  */

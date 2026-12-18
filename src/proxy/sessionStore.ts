@@ -2,7 +2,7 @@ import {
   STORE_META_KEY, STORE_META_VERSION, PRIORITY_STORE_META_VERSION, keyDigest, getStoredSessionGeneration,
   UUID_PATTERN, emptyStoreDocument, parseStoreDocument, serializeLegacyStore,
   agyAssignmentKey, agyAssignmentGeneration, isAgyAssignmentKey, isAgyAssignmentMarker, decodeAgyPriorityAssignment,
-  validatePriorityAssignment, supersedesPriorityAttempt,
+  validatePriorityAssignment, PRIORITY_BLOCKER_TTL_MS, isSettledPriorityBlockerExpired, supersedesPriorityAttempt,
 } from "./session/bookkeeping/legacyCodec"
 import type {
   StoredSessionGeneration, DurablePriorityAssignment, PriorityAssignmentGeneration,
@@ -1457,14 +1457,16 @@ export function claimPriorityAttempt(options: PriorityAttemptClaimOptions):
       if (priorityAssignmentGeneration(options.routeKey, assignment, document.meta)
         !== options.expectedAssignmentGeneration) return false
 
+      const now = Date.now()
       const existing = document.meta.version === PRIORITY_STORE_META_VERSION
         ? document.meta.priorityAttempts[options.routeKey]
         : undefined
+      const activeExisting = existing && isSettledPriorityBlockerExpired(existing, now) ? undefined : existing
       // A settled blocker fences other accounts, not the conversation: a dispatch
       // that can only resume the retained account keeps the blocker and proceeds.
       let retained = false
-      if (existing && !supersedesPriorityAttempt(assignment?.lastHumanTurnIssuedAt, existing, options.turn)) {
-        if (existing.ownerToken !== null || options.retainGenerationId !== existing.generationId || !assignment) return false
+      if (activeExisting && !supersedesPriorityAttempt(assignment?.lastHumanTurnIssuedAt, activeExisting, options.turn)) {
+        if (activeExisting.ownerToken !== null || options.retainGenerationId !== activeExisting.generationId || !assignment) return false
         retained = true
       } else if (!existing && document.meta.version === PRIORITY_STORE_META_VERSION
         && Object.keys(document.meta.priorityAttempts).length >= getMaxPriorityAttemptsLimit()) {
@@ -1480,7 +1482,7 @@ export function claimPriorityAttempt(options: PriorityAttemptClaimOptions):
           priorityRollbackMappings: {},
         }
       }
-      const previous = document.meta.priorityAttempts[options.routeKey]
+      const previous = activeExisting
       let blocked = previous?.blocked ?? false
       let blockedTurnDigest = previous?.blockedTurnDigest ?? null
       let blockedTurnIssuedAt = previous?.blockedTurnIssuedAt ?? null
@@ -1500,7 +1502,7 @@ export function claimPriorityAttempt(options: PriorityAttemptClaimOptions):
         pendingTurnIssuedAt: retained ? null : options.turn?.issuedAt ?? null,
         ownerToken,
         generationId: retained ? previous!.generationId : randomUUID(),
-        updatedAt: Date.now(),
+        updatedAt: now,
       }
       advanceKeySlot(`priority-attempt:${options.routeKey}`, document.meta)
       claimed = true
@@ -1560,6 +1562,34 @@ export function blockPriorityAttempt(routeKey: string, ownerToken: string): bool
   const backend = activeStoreBackend()
   if (backend) return backend.blockPriorityAttempt(getSessionStoreDir(), routeKey, ownerToken)
   return settlePriorityAttempt(routeKey, ownerToken, "block")
+}
+
+/** Remove settled blockers older than PRIORITY_BLOCKER_TTL_MS without touching owned or unblocked attempts. */
+export function pruneExpiredPriorityBlockers(
+  maxAgeMs: number = PRIORITY_BLOCKER_TTL_MS,
+  nowMs: number = Date.now(),
+): number | Promise<number> {
+  const backend = activeStoreBackend()
+  if (backend) return backend.pruneExpiredPriorityBlockers(getSessionStoreDir(), maxAgeMs, nowMs)
+  return (async () => {
+    const cached = readStoreDocumentCached(getStorePath())
+    if (cached.meta.version !== PRIORITY_STORE_META_VERSION) return 0
+    if (!Object.values(cached.meta.priorityAttempts).some((attempt) =>
+      isSettledPriorityBlockerExpired(attempt, nowMs, maxAgeMs))) {
+      return 0
+    }
+    let pruned = 0
+    return mutateStore((document) => {
+      if (document.meta.version !== PRIORITY_STORE_META_VERSION) return false
+      for (const [routeKey, attempt] of Object.entries(document.meta.priorityAttempts)) {
+        if (!isSettledPriorityBlockerExpired(attempt, nowMs, maxAgeMs)) continue
+        delete document.meta.priorityAttempts[routeKey]
+        advanceKeySlot(`priority-attempt:${routeKey}`, document.meta)
+        pruned += 1
+      }
+      return pruned > 0
+    }).then(() => pruned)
+  })()
 }
 
 function validatePriorityPublicationInput(options: SharedSessionAndPriorityAssignmentOptions): void {

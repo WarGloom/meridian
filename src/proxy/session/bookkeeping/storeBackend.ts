@@ -26,6 +26,7 @@ export interface SessionStoreBackend {
   claimPriorityAttempt(directory: string, options: PriorityAttemptClaimOptions): PriorityAttemptClaim | false
   releasePriorityAttempt(directory: string, route: string, token: string): boolean
   blockPriorityAttempt(directory: string, route: string, token: string): boolean
+  pruneExpiredPriorityBlockers(directory: string, maxAgeMs?: number, nowMs?: number): number
   storeSharedSessionAndPriorityAssignment(directory: string, options: PriorityPublicationOptions):
     SharedSessionAndPriorityAssignmentResult | false
   finalizeSharedSessionAndPriorityAssignment(directory: string,

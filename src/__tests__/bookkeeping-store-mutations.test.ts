@@ -15,7 +15,8 @@ import { storeSharedSession } from "../proxy/session/bookkeeping/storeWriteSql"
 import { attachSharedTranscriptLocator, evictSharedSession, clearSharedSessions } from "../proxy/session/bookkeeping/storeMaintenanceWriteSql"
 import { sqliteSessionStoreBackend } from "../proxy/session/bookkeeping/sqliteStoreBackend"
 import { mappingDigest } from "../proxy/session/bookkeeping/mappingMetadata"
-import { claimPriorityAttempt, releasePriorityAttempt, blockPriorityAttempt } from "../proxy/session/bookkeeping/storeAttemptsSql"
+import { claimPriorityAttempt, releasePriorityAttempt, blockPriorityAttempt, pruneExpiredPriorityBlockers } from "../proxy/session/bookkeeping/storeAttemptsSql"
+import { PRIORITY_BLOCKER_TTL_MS } from "../proxy/session/bookkeeping/legacyCodec"
 import { lookupPriorityAssignmentResult } from "../proxy/session/bookkeeping/storePrioritySql"
 import { storeSharedSessionAndPriorityAssignment } from "../proxy/session/bookkeeping/storePublicationSql"
 import { finalizeSharedSessionAndPriorityAssignment, rollbackSharedSessionAndPriorityAssignment } from "../proxy/session/bookkeeping/storeSettlementSql"
@@ -253,6 +254,62 @@ it("block: invalid/missing/stale token false; promotes pending turn and handles 
   expect(blockPriorityAttempt(directory, "route", next.ownerToken)).toBe(true)
   expect(priority().attempt).toMatchObject({ blocked: true, blockedTurnIssuedAt: 2,
     blockedTurnDigest: "b".repeat(43), pendingTurnIssuedAt: null, ownerToken: null })
+})
+
+it("expiry: prunes only settled blockers older than TTL, advances fence slots, and admits fresh claims over expired blockers", async () => {
+  await migrate()
+  let now = 1_900_000_000_000
+  const clock = spyOn(Date, "now").mockImplementation(() => now)
+  try {
+    const expired = claimPriorityAttempt(directory, { routeKey: "expired", expectedAssignmentGeneration: priority("expired").generation,
+      turn: { turnId: "a".repeat(43), issuedAt: 10 } })
+    const exactBoundary = claimPriorityAttempt(directory, { routeKey: "boundary", expectedAssignmentGeneration: priority("boundary").generation,
+      turn: { turnId: "b".repeat(43), issuedAt: 10 } })
+    const ownedUnblocked = claimPriorityAttempt(directory, { routeKey: "owned-unblocked", expectedAssignmentGeneration: priority("owned-unblocked").generation,
+      turn: { turnId: "c".repeat(43), issuedAt: 10 } })
+    const ownedBlockedBase = claimPriorityAttempt(directory, { routeKey: "owned-blocked", expectedAssignmentGeneration: priority("owned-blocked").generation,
+      turn: { turnId: "d".repeat(43), issuedAt: 10 } })
+    const claimOverExpired = claimPriorityAttempt(directory, { routeKey: "claim-over", expectedAssignmentGeneration: priority("claim-over").generation,
+      turn: { turnId: "e".repeat(43), issuedAt: 10 } })
+    if (!expired || !exactBoundary || !ownedUnblocked || !ownedBlockedBase || !claimOverExpired) throw new Error("seed claim rejected")
+    expect(blockPriorityAttempt(directory, "expired", expired.ownerToken)).toBe(true)
+    expect(blockPriorityAttempt(directory, "owned-blocked", ownedBlockedBase.ownerToken)).toBe(true)
+    expect(blockPriorityAttempt(directory, "claim-over", claimOverExpired.ownerToken)).toBe(true)
+    // Re-claim owned-blocked with a newer turn so blocked=1 AND owner_token IS NOT NULL.
+    const ownedBlocked = claimPriorityAttempt(directory, { routeKey: "owned-blocked", expectedAssignmentGeneration: priority("owned-blocked").generation,
+      turn: { turnId: "f".repeat(43), issuedAt: 11 } })
+    if (!ownedBlocked) throw new Error("owned-blocked re-claim rejected")
+    now += 1
+    expect(blockPriorityAttempt(directory, "boundary", exactBoundary.ownerToken)).toBe(true)
+
+    // Advance so expired/owned-unblocked/owned-blocked/claim-over are TTL+1 ms old, while boundary is exactly TTL ms old.
+    now = 1_900_000_000_000 + PRIORITY_BLOCKER_TTL_MS + 1
+
+    // Even before the sweep runs, and even at the attempt cap, a route with an expired settled blocker admits a fresh claim.
+    process.env.MERIDIAN_MAX_PRIORITY_ATTEMPTS = "5"
+    expect(claimPriorityAttempt(directory, { routeKey: "boundary", expectedAssignmentGeneration: priority("boundary").generation })).toBe(false)
+    const fresh = claimPriorityAttempt(directory, { routeKey: "claim-over", expectedAssignmentGeneration: priority("claim-over").generation })
+    expect(fresh).not.toBe(false)
+    if (!fresh) return
+    expect(priority("claim-over").attempt).toMatchObject({ blocked: false, blockedTurnDigest: null, blockedTurnIssuedAt: null,
+      ownerToken: fresh.ownerToken })
+    expect(releasePriorityAttempt(directory, "claim-over", fresh.ownerToken)).toBe(true)
+    expect(priority("claim-over").attempt).toBeUndefined()
+
+    // Sweep removes only the expired settled blocker and advances its fence slot.
+    const slot = mappingDigest("priority-attempt:expired").slice(0, 4)
+    const slotBefore = Number(handle!.reader.get("SELECT counter FROM fence_slots WHERE namespace='store' AND slot=?", slot)?.counter ?? 0)
+    expect(pruneExpiredPriorityBlockers(directory, PRIORITY_BLOCKER_TTL_MS, now)).toBe(1)
+    expect(priority("expired").attempt).toBeUndefined()
+    expect(priority("boundary").attempt).toMatchObject({ blocked: true, ownerToken: null })
+    expect(priority("owned-unblocked").attempt).toMatchObject({ blocked: false, ownerToken: ownedUnblocked.ownerToken })
+    expect(priority("owned-blocked").attempt).toMatchObject({ blocked: true, ownerToken: ownedBlocked.ownerToken })
+    expect(handle!.reader.get("SELECT counter FROM fence_slots WHERE namespace='store' AND slot=?", slot)?.counter).toBe(slotBefore + 1)
+    expect(handle!.reader.get("SELECT value FROM bookkeeping_counts WHERE kind='priority_attempts'")?.value).toBe(3)
+    expect(pruneExpiredPriorityBlockers(directory, PRIORITY_BLOCKER_TTL_MS, now)).toBe(0)
+  } finally {
+    clock.mockRestore()
+  }
 })
 
 it("publish: exact joint CAS, stale mapping/route/owner, attempt bypass and rollback ownership guards", async () => {
@@ -591,6 +648,7 @@ it("full backend: every store facade operation dispatches to migrated SQLite, JS
   const second = (await legacy.claimPriorityAttempt({ routeKey: "route", expectedAssignmentGeneration: missing.generation }))
   if (!second) throw new Error("claim rejected")
   expect((await legacy.blockPriorityAttempt("route", second.ownerToken))).toBe(true)
+  expect((await legacy.pruneExpiredPriorityBlockers(PRIORITY_BLOCKER_TTL_MS, Date.now()))).toBe(0)
   const third = (await legacy.claimPriorityAttempt({ routeKey: "route", expectedAssignmentGeneration: missing.generation,
     turn: { turnId: "a".repeat(43), issuedAt: 1 } }))
   if (!third) throw new Error("claim rejected")
