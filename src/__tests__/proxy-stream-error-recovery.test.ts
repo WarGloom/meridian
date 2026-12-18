@@ -32,6 +32,8 @@ import {
   blockStop,
   parseSSE,
   withMockSdkSessionId,
+  toolUseBlockStart,
+  inputJsonDelta,
 } from "./helpers"
 import { UpstreamIdleError } from "../proxy/streamIdleGuard"
 
@@ -40,6 +42,7 @@ let mockErrorAfter: number | null = null
 const RATE_LIMIT_ERROR = "429 Too Many Requests - rate limit exceeded"
 let mockErrorMessage = RATE_LIMIT_ERROR
 let mockStreamError: Error | null = null
+let mockLogObserver: ((event: string, fields?: Record<string, unknown>) => void) | undefined
 
 installSdkMock(() => ({
   query: (params: any) => {
@@ -59,7 +62,7 @@ installSdkMock(() => ({
 }), "proxy-stream-error-recovery.test.ts")
 
 installLoggerMock(() => ({
-  claudeLog: () => {},
+  claudeLog: (event: string, fields?: Record<string, unknown>) => { mockLogObserver?.(event, fields) },
   withClaudeLogContext: (_ctx: any, fn: any) => fn(),
 }))
 
@@ -74,7 +77,7 @@ function createTestApp() {
   return app
 }
 
-async function postStream(app: any, content = "hello") {
+async function postStream(app: any, content = "hello", tools?: Array<Record<string, unknown>>) {
   const req = new Request("http://localhost/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -83,6 +86,7 @@ async function postStream(app: any, content = "hello") {
       max_tokens: 1024,
       stream: true,
       messages: [{ role: "user", content }],
+      ...(tools ? { tools } : {}),
     }),
   })
   const response = await app.fetch(req)
@@ -103,6 +107,7 @@ describe("Stream error recovery after message_start", () => {
     mockErrorAfter = null
     mockErrorMessage = RATE_LIMIT_ERROR
     mockStreamError = null
+    mockLogObserver = undefined
     await clearSessionCache()
   })
 
@@ -332,5 +337,93 @@ describe("Stream error recovery after message_start", () => {
     expect(eventTypes).toContain("message_stop")
     expect(eventTypes).not.toContain("error")
     expect(JSON.stringify(events)).not.toContain("upstream_timeout")
+  })
+
+  it.each([
+    ["empty input", []],
+    ["partial json", [inputJsonDelta(1, '{"file_pa')]],
+  ] as const)("leaves an open client tool_use block unclosed and ends with the error frame (%s)", async (_label, deltas) => {
+    const savedPassthrough = process.env.MERIDIAN_PASSTHROUGH
+    process.env.MERIDIAN_PASSTHROUGH = "1"
+    const logs: Array<{ event: string; fields?: Record<string, unknown> }> = []
+    mockLogObserver = (event, fields) => logs.push({ event, fields })
+    try {
+      mockMessages = [
+        messageStart("msg_open_tool"),
+        textBlockStart(0),
+        textDelta(0, "Checking"),
+        blockStop(0),
+        toolUseBlockStart(1, "read", "tu-open"),
+        ...deltas,
+      ]
+      mockErrorAfter = mockMessages.length
+      const events = await postStream(createTestApp(), "read a file", [
+        { name: "read", description: "read a file", input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } },
+      ])
+      expect(events.some(e => e.event === "content_block_start" && JSON.stringify(e.data).includes('"id":"tu-open"'))).toBe(true)
+      expect(events.filter(e => e.event === "content_block_stop").map(e => e.data.index)).toEqual([0])
+      expect(events.filter(e => e.event === "message_delta" || e.event === "message_stop")).toEqual([])
+      expect(events.at(-1)).toMatchObject({ event: "error", data: { type: "error", error: { type: "rate_limit_error" } } })
+      expect(logs.filter(l => l.event === "stream.open_tool_blocks_aborted")).toEqual([
+        { event: "stream.open_tool_blocks_aborted", fields: { source: "error", count: 1 } },
+      ])
+      expect(logs.some(l => l.event === "envelope.violation" || l.event === "stream.dangling_blocks_closed")).toBe(false)
+    } finally {
+      if (savedPassthrough === undefined) delete process.env.MERIDIAN_PASSTHROUGH
+      else process.env.MERIDIAN_PASSTHROUGH = savedPassthrough
+    }
+  })
+
+  it("drops buffered tool arguments instead of flushing or closing an open repairable tool_use on stream error", async () => {
+    const savedPassthrough = process.env.MERIDIAN_PASSTHROUGH
+    process.env.MERIDIAN_PASSTHROUGH = "1"
+    try {
+      mockMessages = [
+        messageStart("msg_buffered_tool"),
+        toolUseBlockStart(0, "mcp__oc__measure", "tu-buffered"),
+        inputJsonDelta(0, '{"timeout":"60"}'),
+      ]
+      mockErrorAfter = 3
+      const events = await postStream(createTestApp(), "measure", [
+        { name: "measure", description: "measure", input_schema: { type: "object", properties: { timeout: { type: "number" } }, required: ["timeout"] } },
+      ])
+      expect(events.some(e => e.event === "content_block_start" && JSON.stringify(e.data).includes('"id":"tu-buffered"'))).toBe(true)
+      expect(events.filter(e => e.event === "content_block_delta")).toEqual([])
+      expect(events.filter(e => e.event === "content_block_stop")).toEqual([])
+      expect(events.filter(e => e.event === "message_delta" || e.event === "message_stop")).toEqual([])
+      expect(events.at(-1)).toMatchObject({ event: "error", data: { type: "error", error: { type: "rate_limit_error" } } })
+    } finally {
+      if (savedPassthrough === undefined) delete process.env.MERIDIAN_PASSTHROUGH
+      else process.env.MERIDIAN_PASSTHROUGH = savedPassthrough
+    }
+  })
+
+  it("emits timeout_error instead of message_stop when UpstreamIdleError hits an open tool_use block", async () => {
+    const savedPassthrough = process.env.MERIDIAN_PASSTHROUGH
+    process.env.MERIDIAN_PASSTHROUGH = "1"
+    const logs: Array<{ event: string; fields?: Record<string, unknown> }> = []
+    mockLogObserver = (event, fields) => logs.push({ event, fields })
+    try {
+      mockMessages = [
+        messageStart("msg_idle_open_tool"),
+        toolUseBlockStart(0, "read", "tu-idle"),
+      ]
+      mockErrorAfter = 2
+      mockStreamError = new UpstreamIdleError(90_000, 90_001)
+      const events = await postStream(createTestApp(), "read stalled", [
+        { name: "read", description: "read", input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } },
+      ])
+      expect(events.some(e => e.event === "content_block_start" && JSON.stringify(e.data).includes('"id":"tu-idle"'))).toBe(true)
+      expect(events.filter(e => e.event === "content_block_stop")).toEqual([])
+      expect(events.filter(e => e.event === "message_delta" || e.event === "message_stop")).toEqual([])
+      expect(events.at(-1)).toMatchObject({ event: "error", data: { type: "error", error: { type: "timeout_error" } } })
+      expect(logs.filter(l => l.event === "stream.open_tool_blocks_aborted")).toEqual([
+        { event: "stream.open_tool_blocks_aborted", fields: { source: "error", count: 1 } },
+      ])
+      expect(logs.some(l => l.event === "envelope.violation")).toBe(false)
+    } finally {
+      if (savedPassthrough === undefined) delete process.env.MERIDIAN_PASSTHROUGH
+      else process.env.MERIDIAN_PASSTHROUGH = savedPassthrough
+    }
   })
 })

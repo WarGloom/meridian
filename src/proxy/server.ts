@@ -8235,7 +8235,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // with an unterminated tool_use block that renders as an
             // argument-less aborted call (#552 "red reads") — the recovery
             // path closes these explicitly before its final frames.
-            const openClientBlocks = new Set<number>()
+            const openClientBlocks = new Map<number, string>()
 
             // Keep argument buffers alive across drain/abort recovery, which can
             // close a block even when its SDK content_block_stop never arrived.
@@ -8278,14 +8278,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }
             }
 
-            // Envelope integrity: every path that ends the client stream must
-            // first terminate any content block whose start was forwarded but
-            // whose stop hasn't been — an unterminated block renders
-            // client-side as an argument-less aborted ("red") tool call
-            // (#552). The error-recovery path already does this; this helper
-            // extends the guarantee to ALL close paths (early stop, turn-2
-            // suppression, drain-close). With the deny-hold in place blocks
-            // normally complete before any close — this is the backstop.
             // #742: never close a client turn merely because deny messages
             // settled while a later parallel block is still streaming. The
             // client closes only on the canonical turn-1 tool_use delta below,
@@ -8294,20 +8286,34 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             const flushOpenClientBlocks = (
               source: string,
               observe: (callback: () => void) => void = callback => callback(),
-            ): void => {
-              if (openClientBlocks.size === 0) return
-              observe(() => recordEnvelopeViolations([...openClientBlocks].map((idx) => ({
-                type: "dangling_block" as const,
-                detail: `content block ${idx} still open at ${source} close`,
-              }))))
-              observe(() => claudeLog("stream.dangling_blocks_closed", { source, count: openClientBlocks.size }))
-              for (const idx of openClientBlocks) {
-                flushToolArguments(idx)
-                safeEnqueue(encoder.encode(
-                  `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: idx })}\n\n`
-                ), `${source}_close_dangling`)
+              leaveToolUseOpen = false,
+            ): boolean => {
+              if (openClientBlocks.size === 0) return false
+              const toClose: number[] = []
+              const leftOpenTools: number[] = []
+              for (const [idx, blockType] of openClientBlocks) {
+                if (leaveToolUseOpen && blockType === "tool_use") leftOpenTools.push(idx)
+                else toClose.push(idx)
               }
-              openClientBlocks.clear()
+              if (toClose.length > 0) {
+                observe(() => recordEnvelopeViolations(toClose.map((idx) => ({
+                  type: "dangling_block" as const,
+                  detail: `content block ${idx} still open at ${source} close`,
+                }))))
+                observe(() => claudeLog("stream.dangling_blocks_closed", { source, count: toClose.length }))
+                for (const idx of toClose) {
+                  flushToolArguments(idx)
+                  safeEnqueue(encoder.encode(
+                    `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: idx })}\n\n`
+                  ), `${source}_close_dangling`)
+                  openClientBlocks.delete(idx)
+                }
+              }
+              if (leftOpenTools.length > 0) {
+                for (const idx of leftOpenTools) pendingToolArguments.delete(idx)
+                observe(() => claudeLog("stream.open_tool_blocks_aborted", { source, count: leftOpenTools.length }))
+              }
+              return leftOpenTools.length > 0
             }
 
             // Hoisted out of the try so the client-abort branch of the catch
@@ -8460,8 +8466,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 totalDurationMs: totalMs, contentBlocks: contentBlocksForwarded,
                 textEvents: textEventsForwarded, error: classified.type,
               }))
-              if (messageStartEmitted) {
-                flushOpenClientBlocks("handler_error", observeStreamFailure)
+              const hasOpenToolUse = messageStartEmitted
+                && flushOpenClientBlocks("handler_error", observeStreamFailure, true)
+              if (messageStartEmitted && !hasOpenToolUse) {
                 enqueueTerminalDelta(encoder.encode(`event: message_delta\ndata: ${JSON.stringify({
                   type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null },
                   usage: { output_tokens: lastUsage?.output_tokens ?? 0 },
@@ -8473,7 +8480,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 type: "error", error: { type: classified.type, message: classified.message,
                   ...retryAfterBodyFields(retryAfter) },
               })}\n\n`), "handler_error_event")
-              if (messageStartEmitted) {
+              if (messageStartEmitted && !hasOpenToolUse) {
                 sendTerminalStop("handler_error_message_stop")
               }
               closeStream()
@@ -9252,11 +9259,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
                     // Track envelope integrity: which forwarded blocks are open.
                     if (eventType === "content_block_start") {
-                      const idx = (event as any).index
-                      if (typeof idx === "number") openClientBlocks.add(idx)
+                      const started = event as { index?: unknown; content_block?: { type?: unknown } }
+                      if (typeof started.index === "number") {
+                        openClientBlocks.set(started.index, typeof started.content_block?.type === "string" ? started.content_block.type : "unknown")
+                      }
                     } else if (eventType === "content_block_stop") {
-                      const idx = (event as any).index
-                      if (typeof idx === "number") openClientBlocks.delete(idx)
+                      const stopped = event as { index?: unknown }
+                      if (typeof stopped.index === "number") openClientBlocks.delete(stopped.index)
                     }
 
                     // Uncaptured-recovery completeness tracker: record what the
@@ -11107,11 +11116,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 ) {
                   options.priorityAttemptExposure.discardedForRetry = () => uncertainPublications.size === 0
                 }
+              } else if (messageStartEmitted && flushOpenClientBlocks("error", undefined, true)) {
+                safeEnqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
+                  type: "error",
+                  error: providerErrorBody(streamErr, refusal, streamRetryAfter),
+                })}\n\n`), "error_event_open_tool")
               } else if (messageStartEmitted) {
-                // An upstream failure can cut a block between its start and
-                // stop. Close every forwarded block before any terminal or
-                // error frame so the client never commits a dangling envelope.
-                flushOpenClientBlocks("error")
                 const errorStopReason = assistantRefusal ? "refusal" : "max_tokens"
                 claudeLog("response.error_envelope", {
                   mode: "stream",

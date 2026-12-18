@@ -2767,6 +2767,50 @@ describe("Integration: passthrough early stop", () => {
     expect(row).toMatchObject({ status: 500, error: "api_error" })
   })
 
+  it("stream: leaves an open client tool_use block unclosed when handler_error terminates recovery", async () => {
+    const sessionHeader = "es-handler-open-tool"
+    const sessionKey = `${sessionHeader}-${TEST_RUN_ID}`
+    const logs: Array<{ event: string; fields?: Record<string, unknown> }> = []
+    mockLogObserver = (event, fields) => logs.push({ event, fields })
+    mockMessages = [
+      messageStart("msg_handler_open_tool"),
+      toolUseBlockStart(0, "read", "tu-closed"),
+      inputJsonDelta(0, '{"file_path":"x"}'),
+      blockStop(0),
+      toolUseBlockStart(1, "read", "tu-open"),
+      inputJsonDelta(1, '{"file_pa'),
+      assistantMessage([
+        { type: "tool_use", id: "tu-closed", name: "read", input: { file_path: "x" } },
+      ]),
+    ]
+    mockTerminalError = new Error("Claude Code returned an error result: Reached maximum number of turns (1)")
+    mockBeforeTerminalError = async () => {
+      expect(await storeSharedSession(sessionKey, "concurrent-winner")).toBeTruthy()
+    }
+    const requestId = `handler-open-tool-${TEST_RUN_ID}`
+    const response = await post(app, {
+      model: "claude-sonnet-4-5", max_tokens: 400, stream: true, tools: [READ_TOOL],
+      messages: [{ role: "user", content: "read x while a second call is open" }],
+    }, sessionHeader, { "x-request-id": requestId })
+    const events = parseSSE(await readNaturallyClosedStream(response))
+    expect(events.filter(e => e.event === "content_block_start").map(e => e.data.index)).toEqual([0, 1])
+    expect(events.filter(e => e.event === "content_block_stop").map(e => e.data.index)).toEqual([0])
+    expect(events.filter(e => e.event === "message_delta" || e.event === "message_stop")).toEqual([])
+    expect(events.at(-1)).toMatchObject({
+      event: "error",
+      data: {
+        type: "error",
+        error: { type: "api_error", message: "Shared session mapping changed before recovery invalidation" },
+      },
+    })
+    expect(logs.some(l => l.event === "stream.handler_failed")).toBe(true)
+    expect(logs.filter(l => l.event === "stream.open_tool_blocks_aborted")).toEqual([
+      { event: "stream.open_tool_blocks_aborted", fields: { source: "handler_error", count: 1 } },
+    ])
+    expect(logs.some(l => l.event === "envelope.violation" || l.event === "stream.dangling_blocks_closed")).toBe(false)
+    expect(lookupSharedSession(sessionKey)?.claudeSessionId).toBe("concurrent-winner")
+  })
+
   it("stream: closes committed capped recovery without a second terminal pair when its telemetry observer throws", async () => {
     const toolTurn = assistantMessage([
       { type: "tool_use", id: "recovery-observer-tool", name: "read", input: { file_path: "x" } },

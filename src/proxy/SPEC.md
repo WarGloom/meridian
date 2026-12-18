@@ -135,6 +135,37 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   was kept, the turn-2 path still closes the abandoned call with its truncated
   arguments.
 
+- **Mid-stream error envelopes never complete an open client `tool_use` block.**
+  When a streaming request fails after `message_start` — on the SDK catch path
+  (`error`) or in `terminateFailedStream` (`handler_error`) — and any forwarded
+  client `tool_use` block is still open (`content_block_stop` never arrived from
+  upstream), Meridian leaves that block open, drops any buffered repair
+  arguments for it, omits `message_delta` and `message_stop`, and sends only
+  `event: error` (including for `UpstreamIdleError`, because `message_stop`
+  without `event: error` lets Anthropic clients finalize open calls via
+  `finishAll`). Open text and thinking blocks keep their existing
+  `content_block_stop` closure (`dangling_block` + `stream.dangling_blocks_closed`)
+  and, when no client `tool_use` block is open, the existing error envelope
+  (`message_delta` → `error` → `message_stop`) is unchanged. A client `tool_use`
+  block that already closed before the failure stays delivered as-is. Leaving
+  unfinished `tool_use` blocks open on error is recorded as
+  `stream.open_tool_blocks_aborted` (`{ source, count }`), not as an
+  `envelope.violation` (`dangling_block`) or `stream.dangling_blocks_closed`.
+  Durable priority settlement is unchanged (exposed attempts settle as `block`).
+  Per-wire outcome when a `tool_use` block is open at failure:
+  - Anthropic Messages (`/v1/messages`): no `content_block_stop` and no
+    `message_stop`, only `event: error`, so clients that complete a tool call on
+    block stop or message stop never execute the unfinished call.
+  - Responses translation (`/v1/responses`): no `response.function_call_arguments.done`,
+    no `response.output_item.done`, and no `response.incomplete`; `event: error`
+    is not translated and the stream closes without a terminal event.
+  - Chat Completions (`/v1/chat/completions`): no `finish_reason: "length"` and
+    no flushed repair buffer; `data: {"error": ...}` and `data: [DONE]` follow.
+    Known limit: unbuffered tool-argument chunks already streamed before the
+    failure cannot be withdrawn, so a client that executes a call as soon as its
+    streamed arguments parse as JSON can still run it if the failure fell after
+    the last JSON byte.
+
 - **Externally stopped Claude Code processes are transient.** SDK exits 143
   (SIGTERM) and 137 (SIGKILL), including the SDK's null-code `terminated by
   signal SIGTERM/SIGKILL` form, return 503 `api_error` with “Service temporarily
