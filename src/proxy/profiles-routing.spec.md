@@ -90,6 +90,19 @@ Claude retry. A complete batch needs no witness: it is finished client history
 eligible turn replays the full supplied history. Do not mix old and new writers against
 a shared store or downgrade with outstanding agy tool rounds.
 
+Unattested work that holds the session's turn leases continues an agy-owned
+route that a human turn assigned on agy as fresh work. An example is an OpenCode V2 model loop that a
+`synthetic` entry (background result, reply check, continuation prompt) starts
+after an `assistant` reply. agy holds that conversation; a move to Claude is a
+backend transition, which only a new eligible turn may make. Its one candidate
+is agy. The work has retention authority only: it never promotes, never
+advances the human high-water mark and never supersedes or clears a blocker,
+so an unsuperseded blocker still answers 409. A client retry of an answered
+request replays the saved answer. A repeat of the recorded human or child turn
+without client-tool results, unattested work on a child route, and unattested
+work without the turn leases (an adapter-declared auxiliary request) stay
+cache-only.
+
 An unpinned, keyed Claude request to /v1/messages can also make a fresh
 Claude replay when the trailing results are all agy IDs and match the last
 assistant's complete tool batch exactly, with no duplicates. The durable route

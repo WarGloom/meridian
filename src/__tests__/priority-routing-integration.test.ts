@@ -1111,6 +1111,49 @@ describe("priority routing", () => {
     } finally { await server.closeBackend?.() }
   })
 
+  it("serves an unattested wake after an agy reply on the agy owner without human-turn authority", async () => {
+    process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
+    const dir = mkdtempSync(join(tmpdir(), "meridian-agy-wake-"))
+    const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",
+      antigravity: { executable: fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url)), statePath: join(dir, "agy.sqlite") } })
+    try {
+      const session = "ses_agy_synthetic_wake"
+      const model = "claude-sonnet-5-5"
+      const served = await postMessages(server.app, { headers: trustedOpenCodeTurnHeaders(session, "agy-human"), model, stream: false,
+        content: "SKIP_TOOLS first answer" })
+      const reply = z.object({ content: z.array(z.object({ type: z.literal("text"), text: z.string() })) }).parse(await served.json())
+      const human = durableRoute(session)
+      expect(human).toMatchObject({ profileId: "agy-account" })
+      // An OpenCode wake (subagent result after the assistant reply) carries no
+      // turn attestation. It formerly answered 409 "response proof is missing".
+      const wake = [{ role: "user", content: "SKIP_TOOLS first answer" }, { role: "assistant", content: reply.content },
+        { role: "user", content: "<background-result kind=subagent> SKIP_TOOLS child finished" }] satisfies TestMessage[]
+      const woken = await postMessages(server.app, { headers: unauthenticatedOpenCodeHeaders(session), model, stream: false, content: wake })
+      const wokenBody = await woken.text()
+      expect(woken.status, wokenBody).toBe(200)
+      expect(wokenBody).toContain("msg_agy_")
+      expect(capturedSdkCalls).toEqual([])
+      expect(durableRoute(session)).toMatchObject({ profileId: "agy-account",
+        lastHumanTurnDigest: human.lastHumanTurnDigest, lastHumanTurnIssuedAt: human.lastHumanTurnIssuedAt })
+      // A client retry of the answered wake replays the saved answer.
+      const retried = await postMessages(server.app, { headers: unauthenticatedOpenCodeHeaders(session), model, stream: false, content: wake })
+      expect(retried.headers.get("x-meridian-response-replayed")).toBe("true")
+      expect(await retried.text()).toBe(wokenBody)
+      // An unattested wake never supersedes an exposed agy attempt's blocker.
+      const partial = await postMessages(server.app, { headers: trustedOpenCodeTurnHeaders(session, "agy-partial"), model, stream: false,
+        content: "COALESCED_QUOTA" })
+      expect(await partial.text()).toContain("Quota exhausted")
+      const fenced = await postMessages(server.app, { headers: unauthenticatedOpenCodeHeaders(session), model, stream: false,
+        content: [{ role: "user", content: "COALESCED_QUOTA" }, { role: "assistant", content: "partial" },
+          { role: "user", content: "<background-result kind=subagent> SKIP_TOOLS late child" }] })
+      expect(fenced.status).toBe(409)
+      expect(lookupPriorityAssignmentResult("opencode:" + session)).toMatchObject({ status: "found", attempt: { blocked: true } })
+    } finally {
+      await server.closeBackend?.()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it("lets a newer human turn supersede an agy route's durable blocker", async () => {
     process.env.MERIDIAN_PROFILE_ORDER = "agy-account,work,personal"
     const server = createProxyServer({ port: 0, host: "127.0.0.1", backend: "combined", profiles: PROFILES, defaultProfile: "work",

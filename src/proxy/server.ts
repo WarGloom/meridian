@@ -4118,8 +4118,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             }
             const checkpoint = childPoolTurn?.checkpoint === true && tailResultIds.length === 0
             const routeTurn = trustedTurn ?? childPoolTurn
-            const replayOnly = storedAgy !== undefined && !agyResults && (!routeTurn || routeTurn.turnId === stored?.lastHumanTurnDigest)
-            let agyRequired = (agyResults && !replayStandaloneAgy) || replayOnly || checkpoint
+            // Unattested work that holds the session's turn on a route a human
+            // turn assigned (an OpenCode wake after an assistant reply)
+            // continues the agy owner as fresh work without promotion
+            // authority; a repeat of the recorded turn and child routes stay
+            // cache-only (profiles-routing spec).
+            const agyRetained = storedAgy !== undefined && !agyResults && !requestTurn
+              && humanPriorityTurnIssuedAt(storedTime) > 0 && requestMeta.sessionTurnLeaseId === adapterSessionId
+            const replayOnly = storedAgy !== undefined && !agyResults && !agyRetained
+              && (!routeTurn || routeTurn.turnId === stored?.lastHumanTurnDigest)
+            let agyRequired = (agyResults && !replayStandaloneAgy) || replayOnly || agyRetained || checkpoint
             const adapterBase = adapter.baseName ?? adapter.name
             const effort = readClientEffort({ header: adapterBase === "polytoken" ? undefined : c.req.header("x-opencode-effort"),
               body, currentSystemOverride: true })
