@@ -4553,7 +4553,7 @@ describe("Integration: passthrough early stop", () => {
         expect(json.stop_reason).toBe("tool_use")
       }
       expect(delivered).toEqual(calls)
-      expect(capturedQueryParamsAll[0].options.maxTurns).toBe(4)
+      expect(capturedQueryParamsAll[0].options.maxTurns).toBe(30)
       expect(yieldedCount).toBe(mockMessages.length)
     })
   }

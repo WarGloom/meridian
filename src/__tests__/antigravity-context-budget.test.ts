@@ -616,7 +616,7 @@ describe("Antigravity context budgeting", () => {
     messages.push({ role: "assistant", content: next }, { role: "user", content: [{ type: "tool_result", tool_use_id: next.find(block => block.type === "tool_use")!.id, content: "small" }] })
     const refused = await send(messages)
     expect(refused.status).toBe(400)
-    expect(await refused.text()).toContain("new input exceeds the estimated Antigravity context budget")
+    expect(await refused.text()).toContain("prompt is too long: Antigravity cannot fit this input in the remaining budget; compact the conversation")
   })
 
   for (const extraTokens of [0, 1]) it(`ignores a late usage report from an older call (${extraTokens ? "one token over" : "exact fit"})`, async () => {
@@ -626,7 +626,7 @@ describe("Antigravity context budgeting", () => {
     expect(first.status).toBe(200)
     messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
     const next = text("SKIP_TOOLS NEXT")
-    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), { continuation: true }).input_tokens
     // The newest call reported 40,600 tokens; the older call's 1,105-token report arrives after it.
     runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - extraTokens
     expect((await send([...messages, next])).status).toBe(200)
@@ -857,7 +857,7 @@ describe("Antigravity context budgeting", () => {
     const fresh = await fixture()
     const oversized = await fresh.send([text("SKIP_TOOLS FRESH_HEAD\n" + "x".repeat(400_000) + "\nFRESH_TAIL")])
     expect(oversized.status).toBe(400)
-    expect(await oversized.text()).toContain("prompt is too long:")
+    expect(await oversized.text()).toContain("Antigravity user message is")
     await expect(fresh.steps()).rejects.toThrow("ENOENT")
 
     // 2. Oversized Russian newest message with trailing steering returns 400 instead of splitting.
@@ -865,7 +865,7 @@ describe("Antigravity context budgeting", () => {
     const ruLong = "Разработка распределённых систем требует внимательного отношения к согласованности данных. ".repeat(1_000)
     const steered = await steering.send([text(ruLong), { role: "system", content: "Отвечай кратко" }])
     expect(steered.status).toBe(400)
-    expect(await steered.text()).toContain("prompt is too long:")
+    expect(await steered.text()).toContain("Antigravity cannot fit the newest complete turn in its input budget")
     await expect(steering.steps()).rejects.toThrow("ENOENT")
 
     // 3. Long Russian history with a short newest turn uses one trimmed cold step (no History loading steps).
@@ -882,13 +882,13 @@ describe("Antigravity context budgeting", () => {
     expect(coldFrames[0]!.prompt).not.toStartWith("History loading step.")
     expect(coldFrames[0]!.prompt).toContain("КОРОТКИЙ_ВОПРОС")
 
-    // 4. Warm continuation overflow retires the warm process and returns 400 instead of splitting.
+    // 4. An oversized warm input returns 400 before it touches the warm process.
     const warm = await fixture()
     expect((await warm.send([text("SKIP_TOOLS first")])).status).toBe(200)
     const warmOverflow = await warm.send([text("SKIP_TOOLS first"), assistant("READY"), text("SKIP_TOOLS " + "x".repeat(220_000))])
     expect(warmOverflow.status).toBe(400)
-    expect(await warmOverflow.text()).toContain("prompt is too long:")
-    expect(warm.runtime.reclaimed).toBe(1)
+    expect(await warmOverflow.text()).toContain("Antigravity user message is")
+    expect(warm.runtime.reclaimed).toBe(0)
     expect(await warm.steps()).toHaveLength(1)
 
     // 5. Restored CLI delta overflow returns 400 instead of splitting.
@@ -901,7 +901,7 @@ describe("Antigravity context budgeting", () => {
     })
     const restoredOverflow = await restored.send([...history, text("SKIP_TOOLS RESTORED_HEAD " + "\u6f22".repeat(20_000))])
     expect(restoredOverflow.status).toBe(400)
-    expect(await restoredOverflow.text()).toContain("prompt is too long:")
+    expect(await restoredOverflow.text()).toContain("Antigravity input step exceeds its estimated budget of 52000 tokens")
     await expect(restored.steps()).rejects.toThrow("ENOENT")
   })
 })

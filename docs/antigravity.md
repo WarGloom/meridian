@@ -228,7 +228,7 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | Optional lower UTF-8 byte bound. `0` disables this secondary bound, not `MERIDIAN_AGY_HISTORY_STEP_BYTES`. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
 | `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | per-model (`1016000` / `968000` / `120000` / `480000`) | Estimated context safety budget; 1–1048576. Includes an output reserve. This is not a provider limit or a retention guarantee. |
-| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to enable bounded multi-step cold replay also for eligible requests without a workspace agent. |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to enable bounded multi-step cold replay also for eligible requests without a workspace agent. With `0`, an oversized newest user message is rejected before process selection; an existing warm process remains running. |
 | `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | UTF-8 byte bound for all agy inputs, including warm client tool batches; 1–190000. |
 | `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `24` | Total multi-step replay inputs including the final request; 1–64. |
 

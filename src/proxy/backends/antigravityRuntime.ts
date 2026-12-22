@@ -212,7 +212,7 @@ export class AntigravityRun {
       this.checkContext(step, request.max_tokens)
       return [step]
     }
-    if ((limits.chunked || this.agentSystem) && !request.output_config?.format &&
+    if (limits.allowSplit && (limits.chunked || this.agentSystem) && !request.output_config?.format &&
       !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents) {
       const changes: AgStepChange[] = []
       try {
