@@ -25,14 +25,16 @@ export interface RequestRow {
 const nullable = (value: unknown) => number(value) ?? null
 
 export function requestRow(raw: Record<string, unknown>): RequestRow {
-  const { name, longContext } = modelName(raw.model)
+  const requestModel = text(raw.requestModel)
+  const requested = modelName(requestModel || raw.model)
+  const longContext = requested.longContext || modelName(raw.model).longContext
   const input = number(raw.inputTokens) ?? 0, read = number(raw.cacheReadInputTokens) ?? 0, write = number(raw.cacheCreationInputTokens) ?? 0
   const status = nullable(raw.status)
   const error = text(raw.error)
   const keepalive = text(raw.requestSource) === 'cache-keepalive'
   return {
     id: text(raw.requestId), timestamp: number(raw.timestamp) ?? 0,
-    model: name, longContext, requestModel: text(raw.requestModel), mode: text(raw.mode),
+    model: requested.name, longContext, requestModel, mode: text(raw.mode),
     adapter: text(raw.adapter), source: text(raw.requestSource), provider: text(raw.provider) || 'claude', profile: text(raw.profileId),
     status, error, keepalive,
     // A keepalive beat that never reached upstream was skipped, not failed.

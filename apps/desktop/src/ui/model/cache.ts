@@ -79,7 +79,7 @@ export function missReason(row: RequestRow, prior: RequestRow | undefined): stri
   if (row.lineage === 'diverged') return 'The history no longer matches the stored session'
   if (!prior) return 'Resumed a conversation whose earlier turns are not among the loaded requests — most likely idle past its cache lifetime'
   if (prior.profile && row.profile && prior.profile !== row.profile) return `Switched from ${prior.profile} to ${row.profile} — each account has its own cache`
-  if (prior.model !== row.model) return `Model changed from ${prior.model} to ${row.model} — caches are per model`
+  if (prior.raw.model !== row.raw.model) return `Model changed from ${prior.model} to ${row.model} — caches are per model`
   const gap = row.timestamp - prior.timestamp
   if (gap > CACHE_TTL_LONG_MS) return `${Math.round(gap / 60_000)} min since the previous turn — past even the one-hour cache`
   if (gap > CACHE_TTL_MS) return `${Math.round(gap / 60_000)} min since the previous turn — past the five-minute cache (API key or Extra Usage)`

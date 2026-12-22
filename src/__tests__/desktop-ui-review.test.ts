@@ -9,7 +9,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { accountAction, buildAccounts, chatGptManaged, chatGptOwner, limitedCount, ownerCommands, servingAccount } from '../../apps/desktop/src/ui/model/accounts'
 import { pricingTable, requestCost, requestRows } from '../../apps/desktop/src/ui/model/requests'
-import { cacheSavings } from '../../apps/desktop/src/ui/model/cache'
+import { cacheSavings, missReason } from '../../apps/desktop/src/ui/model/cache'
 import { accountsRead, dataState, failingProvider, healthChip, providerState } from '../../apps/desktop/src/ui/model/status'
 import { chartSeries } from '../../apps/desktop/src/ui/model/series'
 import { findRequest, rowsInWindow, trafficStats } from '../../apps/desktop/src/ui/model/traffic'
@@ -142,6 +142,16 @@ describe('accounts: organisation, follow mode and Extra Usage', () => {
 
 describe('pricing matches the server', () => {
   const row = (raw: Record<string, unknown>) => requestRows([{ requestId: 'r', timestamp: NOW, inputTokens: 1_000_000, outputTokens: 0, ...raw }])[0]!
+  test('displays the requested model and falls back to the recorded model when absent', () => {
+    expect(row({ model: 'sonnet', requestModel: 'claude-opus-4-6' })).toMatchObject({ model: 'claude-opus-4-6', requestModel: 'claude-opus-4-6' })
+    expect(row({ model: 'claude-sonnet-4-6' })).toMatchObject({ model: 'claude-sonnet-4-6', requestModel: '' })
+    expect(row({ model: 'fable[1m]', requestModel: 'claude-mythos-5-2' })).toMatchObject({ model: 'claude-mythos-5-2', longContext: true })
+  })
+  test('compares cache identity by recorded model when only one row has a request model', () => {
+    const prior = row({ requestId: 'prior', sessionId: 's', model: 'sonnet' })
+    const current = row({ requestId: 'current', sessionId: 's', model: 'sonnet', requestModel: 'claude-sonnet-4-6', isResume: true, cacheHitRate: 0 })
+    expect(missReason(current, prior)).toBe('The prompt prefix changed (system prompt, tools or early messages)')
+  })
   test('dated Claude ids price at their family, not the current alias', () => {
     expect(requestCost(row({ model: 'haiku', requestModel: 'claude-haiku-4-5-20251001' }), {})).toBeCloseTo(1, 10)
     expect(requestCost(row({ model: 'opus', requestModel: 'claude-opus-4-1-20250805' }), {})).toBeCloseTo(15, 10)
