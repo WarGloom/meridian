@@ -23,10 +23,10 @@ export function fitsAgStep(prompt: string, limit: AgStepLimit): boolean {
   return Buffer.byteLength(prompt) <= limit.bytes && estimateAgTextTokens(prompt) <= limit.tokens
 }
 
-export function assertAgStep(prompt: string, limit: AgStepLimit): string {
+export function assertAgStep(prompt: string, limit: AgStepLimit, compactable = false): string {
   const bytes = Buffer.byteLength(prompt)
-  if (bytes > limit.bytes) throw new AgStepBudgetError(bytes, 'Antigravity input step is ' + bytes + ' bytes; the limit is ' + limit.bytes + ' bytes')
-  if (estimateAgTextTokens(prompt) > limit.tokens) throw new AgStepBudgetError(bytes, 'Antigravity input step exceeds its estimated budget of ' + limit.tokens + ' tokens')
+  if (bytes > limit.bytes) throw new AgStepBudgetError(bytes, (compactable ? 'prompt is too long: ' : '') + 'Antigravity input step is ' + bytes + ' bytes; the limit is ' + limit.bytes + ' bytes')
+  if (estimateAgTextTokens(prompt) > limit.tokens) throw new AgStepBudgetError(bytes, (compactable ? 'prompt is too long: ' : '') + 'Antigravity input step exceeds its estimated budget of ' + limit.tokens + ' tokens')
   return prompt
 }
 

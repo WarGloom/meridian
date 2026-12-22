@@ -88,5 +88,5 @@ export function renderAgColdTrim(
   const start = boundaries.at(-1)!
   const prompt = start ? compact(at(start), prefix) : undefined
   if (prompt) return prompt
-  throw new AgStepBudgetError(Buffer.byteLength(full), "Antigravity cannot fit the newest complete turn in its input budget; compact older context if needed")
+  throw new AgStepBudgetError(Buffer.byteLength(full), "prompt is too long: Antigravity cannot fit the newest complete turn in its input budget; compact older context if needed")
 }

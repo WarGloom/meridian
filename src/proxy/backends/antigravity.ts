@@ -248,7 +248,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
         const message = body.messages[newest]
         if (message) {
           const bytes = blocks(message).reduce((total, block) => total + (block.type === "text" ? Buffer.byteLength(block.text) : 0), 0)
-          if (bytes > runtime.promptBytes) throw new AgStepBudgetError(bytes, "Antigravity user message is " + bytes + " bytes; the limit is " + runtime.promptBytes + " bytes")
+          if (bytes > runtime.promptBytes) throw new AgStepBudgetError(bytes, "prompt is too long: Antigravity user message is " + bytes + " bytes; the limit is " + runtime.promptBytes + " bytes")
         }
       }
       run = await selectRun(body, request.signal, observe, pool?.forceFresh)

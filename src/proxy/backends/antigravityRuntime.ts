@@ -208,7 +208,7 @@ export class AntigravityRun {
       return [full]
     }
     if (this.restored) {
-      const step = fitAgStep({ messages: request.messages, render, protect: latestTypedRequest(request.messages), limit, observe })?.prompt ?? assertAgStep(full, limit)
+      const step = fitAgStep({ messages: request.messages, render, protect: latestTypedRequest(request.messages), limit, observe })?.prompt ?? assertAgStep(full, limit, true)
       this.checkContext(step, request.max_tokens)
       return [step]
     }
@@ -680,7 +680,7 @@ export class AntigravityRun {
       await this.stageToolSchemas(request)
       const limit = { bytes: this.runtime.promptBytes, tokens: this.runtime.historyLimits.stepTokens }
       const render = (messages: AgMessage[]) => renderAgPrompt({ ...this.framed(request), messages }, agNativeTools(this.runtime.options), { continuation: true, inlineToolSchemas: this.runtime.options.inlineToolSchemas }) + this.promptSuffix
-      const prompt = fitAgStep({ messages: delta, render, protect: latestTypedRequest(delta), limit, observe })?.prompt ?? assertAgStep(render(delta), limit)
+      const prompt = fitAgStep({ messages: delta, render, protect: latestTypedRequest(delta), limit, observe })?.prompt ?? assertAgStep(render(delta), limit, true)
       this.checkContext(prompt, request.max_tokens)
       this.writeInput(prompt)
       this.runtime.reused++

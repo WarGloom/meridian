@@ -8,6 +8,7 @@ import { createAntigravityServer } from "../proxy/backends/antigravity"
 import { blocks, parseAgRequest, renderAgPrompt, type AgMessage } from "../proxy/backends/antigravityProtocol"
 import { agTextTokenWeight, estimateAgTextTokens, estimateAgTokens } from "../proxy/backends/antigravityTokens"
 import { planAgSplit } from "../proxy/backends/antigravityHistory"
+import { assertAgStep } from "../proxy/backends/antigravityStepBudget"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { agNativeTools } from "../proxy/backends/antigravityNative"
 
@@ -56,6 +57,13 @@ async function fixture(priming?: string, persist = false, inlineToolSchemas = tr
 }
 
 describe("Antigravity context budgeting", () => {
+  it("marks only a compactable restored step overflow for client compaction", () => {
+    expect(() => assertAgStep("x", { bytes: 0, tokens: 1 }, true)).toThrow(/^prompt is too long:/)
+    expect(() => assertAgStep("x", { bytes: 0, tokens: 1 })).toThrow(/^Antigravity input step is/)
+    expect(() => assertAgStep("x", { bytes: 1, tokens: 0 }, true)).toThrow(/^prompt is too long:/)
+    expect(() => assertAgStep("x", { bytes: 1, tokens: 0 })).toThrow(/^Antigravity input step exceeds/)
+  })
+
   it("rejects a split replay marker without exposing it in streaming output", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     const { send, steps } = await fixture("final-marker")
@@ -441,7 +449,7 @@ describe("Antigravity context budgeting", () => {
     const rejectedBody = await result.json() as { error: { type: string; message: string } }
     expect(rejectedBody.error.type).toBe("invalid_request_error")
     expect(rejectedBody.error.message).toMatch(/Shorten.*file.*reference/)
-    expect(rejectedBody.error.message.toLowerCase()).not.toContain("prompt is too long")
+    expect(rejectedBody.error.message.toLowerCase()).toStartWith("prompt is too long: antigravity user message is")
     expect(result.headers.get("x-should-retry")).toBe("false")
     expect(await steps()).toHaveLength(1)
     expect((await send([...history, rejected, text("SKIP_TOOLS normal")])).status).toBe(200)
@@ -857,7 +865,8 @@ describe("Antigravity context budgeting", () => {
     const fresh = await fixture()
     const oversized = await fresh.send([text("SKIP_TOOLS FRESH_HEAD\n" + "x".repeat(400_000) + "\nFRESH_TAIL")])
     expect(oversized.status).toBe(400)
-    expect(await oversized.text()).toContain("Antigravity user message is")
+    const oversizedBody = await oversized.json() as { error: { message: string } }
+    expect(oversizedBody.error.message).toStartWith("prompt is too long: Antigravity user message is")
     await expect(fresh.steps()).rejects.toThrow("ENOENT")
 
     // 2. Oversized Russian newest message with trailing steering returns 400 instead of splitting.
@@ -865,7 +874,8 @@ describe("Antigravity context budgeting", () => {
     const ruLong = "Разработка распределённых систем требует внимательного отношения к согласованности данных. ".repeat(1_000)
     const steered = await steering.send([text(ruLong), { role: "system", content: "Отвечай кратко" }])
     expect(steered.status).toBe(400)
-    expect(await steered.text()).toContain("Antigravity cannot fit the newest complete turn in its input budget")
+    const steeredBody = await steered.json() as { error: { message: string } }
+    expect(steeredBody.error.message).toStartWith("prompt is too long: Antigravity cannot fit the newest complete turn in its input budget")
     await expect(steering.steps()).rejects.toThrow("ENOENT")
 
     // 3. Long Russian history with a short newest turn uses one trimmed cold step (no History loading steps).
@@ -887,7 +897,7 @@ describe("Antigravity context budgeting", () => {
     expect((await warm.send([text("SKIP_TOOLS first")])).status).toBe(200)
     const warmOverflow = await warm.send([text("SKIP_TOOLS first"), assistant("READY"), text("SKIP_TOOLS " + "x".repeat(220_000))])
     expect(warmOverflow.status).toBe(400)
-    expect(await warmOverflow.text()).toContain("Antigravity user message is")
+    expect(await warmOverflow.text()).toContain("prompt is too long: Antigravity user message is")
     expect(warm.runtime.reclaimed).toBe(0)
     expect(await warm.steps()).toHaveLength(1)
 
