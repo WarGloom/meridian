@@ -143,7 +143,7 @@ import { LRUMap } from "../utils/lruMap"
 import { telemetryStore, diagnosticLog, createTelemetryRoutes, landingHtml, renderPrometheusMetrics, resolveTelemetryConfig, telemetryEnvSources, diagnosticLogCapacity } from "../telemetry"
 import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
-import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isToolUseConcurrencyResumeError, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
+import { assistantRefusalOf, AssistantRefusalError, classifyAssistantRefusal, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isToolUseConcurrencyResumeError, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields } from "./tokenRefresh"
 import { authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
@@ -6857,7 +6857,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
                   // Tool hooks and structured output are committed exposure
                   // even when the iterator has not yielded assistant content.
-                  if (didYieldContent || options.priorityAttemptExposure?.committed) throw error
+                  if (didYieldContent || assistantRefusal || options.priorityAttemptExposure?.committed) throw error
                   if (retryReplayOverflow(errMsg)) continue
 
                   // Retry: the resume was refused, not answered. Both refusals
@@ -7573,7 +7573,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   : nonStreamRawErrMsg,
                 ...(stderrOutput ? { stderr: stderrOutput } : {})
               })
-              throw idleVerdict ? new IdleStallCeilingError(idleVerdict) : error
+              if (idleVerdict) throw new IdleStallCeilingError(idleVerdict)
+              throw assistantRefusal ? new AssistantRefusalError(nonStreamRawErrMsg) : error
             }
           }
 
@@ -8580,7 +8581,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
                     // Tool hooks and structured output are committed exposure
                     // even before the first client-visible SSE event.
-                    if (didYieldClientEvent || options.priorityAttemptExposure?.committed) throw error
+                    if (didYieldClientEvent || assistantRefusal || options.priorityAttemptExposure?.committed) throw error
                     if (retryReplayOverflow(errMsg)) continue
 
                     // Retry: the resume was refused, not answered — see the
@@ -10377,6 +10378,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 }
               } else if (cutRetryTerminal) {
                 streamErr = { status: 500, type: "api_error", message: "The upstream response was cut off mid-stream; retry the request." }
+              } else if (assistantRefusal) {
+                streamErr = classifyAssistantRefusal(errMsg)
               } else {
                 streamErr = classifyBookkeepingFailure(error, errMsg, model)
               }
@@ -11275,7 +11278,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // reject the internal "upstream_timeout" verdict type.
                 type: error.verdict.type === "upstream_timeout" ? "timeout_error" : error.verdict.type,
               }
-            : error instanceof UnparseableToolJsonError
+            : error instanceof UnparseableToolJsonError || error instanceof AssistantRefusalError
               ? error.classified
               : classifyBookkeepingFailure(error, errMsg)
 

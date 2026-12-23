@@ -857,6 +857,27 @@ export function assistantRefusalOf(row: {
   return { stopDetails: typeof details === "object" ? details : null }
 }
 
+/** A refused request is refused again on every retry and account, so it is the
+ *  request's own 400, carrying Anthropic's reason without Meridian's stderr. */
+export function classifyAssistantRefusal(errMsg: string): ClassifiedError {
+  return {
+    status: 400,
+    type: "invalid_request_error",
+    message: (errMsg.split("\nSubprocess stderr:")[0] ?? "").trim(),
+  }
+}
+
+/** Carries a non-streaming refusal to the route's error handler. */
+export class AssistantRefusalError extends Error {
+  readonly classified: ClassifiedError
+
+  constructor(upstreamMessage: string) {
+    super(upstreamMessage)
+    this.name = "AssistantRefusalError"
+    this.classified = classifyAssistantRefusal(upstreamMessage)
+  }
+}
+
 /** Why a streamed-but-uncaptured tool call is not complete and executable. */
 export type StreamedToolBlockVeto = "unforwarded" | "unclosed" | "incomplete_json"
 

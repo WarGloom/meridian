@@ -166,6 +166,13 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     streamed arguments parse as JSON can still run it if the failure fell after
     the last JSON byte.
 
+- **A safeguard refusal is a final error.** When Claude Code's own assistant
+  row reports `stop_reason: "refusal"`, the error is a 400
+  `invalid_request_error` with Anthropic's text, as the JSON status or the SSE
+  error frame after the `refusal` stop reason. The structured row decides, never
+  the text, whose wording and request ID can match other rules. Meridian does
+  not repeat the attempt, fail over or bench the account.
+
 - **Externally stopped Claude Code processes are transient.** SDK exits 143
   (SIGTERM) and 137 (SIGKILL), including the SDK's null-code `terminated by
   signal SIGTERM/SIGKILL` form, return 503 `api_error` with “Service temporarily

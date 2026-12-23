@@ -124,7 +124,7 @@ try {
     assert.equal(incomplete, "content_filter")
   } else {
     const keepsRequestedModel = mode === "versioned" && !legacy
-    assert.equal(response.status, keepsRequestedModel ? 500 : 200)
+    assert.equal(response.status, keepsRequestedModel ? 400 : 200)
     assert.equal(raw.includes(alternate), !keepsRequestedModel)
     assert.deepEqual(pins, [keepsRequestedModel])
     assert.deepEqual(models, keepsRequestedModel

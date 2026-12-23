@@ -42,10 +42,12 @@ let mockErrorAfter: number | null = null
 const RATE_LIMIT_ERROR = "429 Too Many Requests - rate limit exceeded"
 let mockErrorMessage = RATE_LIMIT_ERROR
 let mockStreamError: Error | null = null
+let mockQueryCount = 0
 let mockLogObserver: ((event: string, fields?: Record<string, unknown>) => void) | undefined
 
 installSdkMock(() => ({
   query: (params: any) => {
+    mockQueryCount++
     return (async function* () {
       let yielded = 0
       for (const msg of mockMessages) {
@@ -107,6 +109,7 @@ describe("Stream error recovery after message_start", () => {
     mockErrorAfter = null
     mockErrorMessage = RATE_LIMIT_ERROR
     mockStreamError = null
+    mockQueryCount = 0
     mockLogObserver = undefined
     await clearSessionCache()
   })
@@ -160,6 +163,28 @@ describe("Stream error recovery after message_start", () => {
       const delta = finalDelta(await postStream(createTestApp())).delta
       expect(delta.stop_reason).toBe("max_tokens")
       expect(delta).not.toHaveProperty("stop_details")
+    })
+
+    // The request ID holds "429", which the text rules read as a rate limit.
+    it.each([true, false])("reports a refusal once, as a final error with Anthropic's reason (stream: %p)", async (stream) => {
+      mockMessages = [...(stream ? [messageStart("msg_refused")] : []), refusalRow()]
+      mockErrorAfter = mockMessages.length
+      mockErrorMessage = `${refusalError}\n\nRequest ID: req_429`
+      const expected = { type: "invalid_request_error", message: mockErrorMessage }
+
+      if (stream) {
+        const events = await postStream(createTestApp())
+        expect((events.find((e) => e.event === "error")?.data as any).error).toEqual(expected)
+      } else {
+        const response = await createTestApp().fetch(new Request("http://localhost/v1/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "claude-sonnet-4-5", max_tokens: 1024, stream: false, messages: [{ role: "user", content: "hello" }] }),
+        }))
+        expect(response.status).toBe(400)
+        expect(((await response.json()) as any).error).toEqual(expected)
+      }
+      expect(mockQueryCount).toBe(1)
     })
   })
 
