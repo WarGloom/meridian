@@ -398,12 +398,15 @@ undergo bounded compatibility normalization:
 ## Turn deadlines
 
 `turnTimeoutMs` bounds each model and preprocessing phase independently. Delivering
-client tools pauses the phase clock; accepting a complete result batch starts a
-new phase with the full allowance. This lets long client-tool loops continue when
-each model phase is healthy, even if their combined model time exceeds one budget.
+client tools pauses the phase clock; accepting a complete result batch or
+completing a history-loading step starts a new phase with the full allowance.
+This lets long client-tool loops and multi-step cold history replays continue
+when each model phase is healthy, even if their combined model time exceeds one
+budget. A single stalled step still ends after `turnTimeoutMs`.
 `pendingToolTimeoutMs` independently limits each client wait. `turnMaxDurationMs`
 is an absolute per-turn cap including all phases and waits (default two hours),
-also passed as the CLI print timeout. It is not reset on tool-result acceptance.
+also passed as the CLI print timeout. It is not reset on history-loading step
+completion or tool-result acceptance.
 Successful completion clears both clocks; a warm user turn starts fresh clocks.
 Timer replacement clears the prior handle first, and the phase deadline is
 validated before the absolute cap so invalid phase settings name the right option.

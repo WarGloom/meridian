@@ -504,6 +504,7 @@ export class AntigravityRun {
               this.loadingActionFrames = []
               this.loadingRejectedUnknownTools.clear()
               this.writeReplayStep()
+              this.resumeModelTimer()
             }
             return
           }

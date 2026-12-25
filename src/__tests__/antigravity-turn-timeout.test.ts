@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createAntigravityServer } from "../proxy/backends/antigravity"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
@@ -125,4 +128,55 @@ describe.skipIf(process.platform === "win32")("Antigravity turn deadlines", () =
     const response = await send({ ...initial, tools: [], messages: [{ role: "user", content: "HANG" }] })
     expect(response.status).toBe(504)
   })
+
+  it("resets the model-phase deadline after each history-loading step while keeping per-step and absolute caps", async () => {
+    const savedChunked = process.env.MERIDIAN_AGY_CHUNKED_HISTORY
+    const savedStepBytes = process.env.MERIDIAN_AGY_HISTORY_STEP_BYTES
+    const directory = await mkdtemp(join(tmpdir(), "agy-replay-deadline-"))
+    closing.push(() => rm(directory, { recursive: true, force: true }))
+    const messages = [
+      { role: "user", content: "EARLIEST" },
+      ...Array.from({ length: 8 }, (_, i) => [
+        { role: "assistant", content: [{ type: "tool_use", id: `tool_${i}`, name: "lookup", input: { key: String(i) } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: `tool_${i}`, content: "x".repeat(6000) }] },
+      ]).flat(),
+      { role: "user", content: "SKIP_TOOLS CURRENT" },
+    ]
+    const replayFixture = (options: AntigravityOptions, delayMs: number, logName: string) => {
+      const logPath = join(directory, logName)
+      const built = fixture(options)
+      built.runtime.childEnv.AGY_FIXTURE_CONTEXT_LOG = logPath
+      built.runtime.childEnv.AGY_FIXTURE_PRIMING_DELAY_MS = String(delayMs)
+      return { ...built, logPath }
+    }
+    try {
+      process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+      process.env.MERIDIAN_AGY_HISTORY_STEP_BYTES = "16000"
+
+      // Combined priming time (~2s across >=3 steps) exceeds turnTimeoutMs (1200ms),
+      // but each individual step fits inside turnTimeoutMs and total fits turnMaxDurationMs.
+      const healthy = replayFixture({ turnTimeoutMs: 1200, turnMaxDurationMs: 15000 }, 500, "healthy.jsonl")
+      const ok = await healthy.send({ ...initial, messages })
+      expect(ok.status).toBe(200)
+      const recorded = (await readFile(healthy.logPath, "utf8")).trim().split("\n")
+      expect(recorded.length).toBeGreaterThanOrEqual(4)
+
+      // A single stalled history-loading step still times out after turnTimeoutMs.
+      const stalled = replayFixture({ turnTimeoutMs: 700, turnMaxDurationMs: 15000 }, 1500, "stalled.jsonl")
+      const stepTimeout = await stalled.send({ ...initial, messages })
+      expect(stepTimeout.status).toBe(504)
+      expect(await stepTimeout.text()).toContain("Antigravity model phase timed out")
+
+      // The absolute turn deadline still caps total time across healthy history-loading steps.
+      const capped = replayFixture({ turnTimeoutMs: 1200, turnMaxDurationMs: 1300 }, 500, "capped.jsonl")
+      const absTimeout = await capped.send({ ...initial, messages })
+      expect(absTimeout.status).toBe(504)
+      expect(await absTimeout.text()).toContain("Antigravity turn exceeded its absolute deadline")
+    } finally {
+      if (savedChunked === undefined) delete process.env.MERIDIAN_AGY_CHUNKED_HISTORY
+      else process.env.MERIDIAN_AGY_CHUNKED_HISTORY = savedChunked
+      if (savedStepBytes === undefined) delete process.env.MERIDIAN_AGY_HISTORY_STEP_BYTES
+      else process.env.MERIDIAN_AGY_HISTORY_STEP_BYTES = savedStepBytes
+    }
+  }, 20000)
 })

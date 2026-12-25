@@ -122,6 +122,7 @@ async function main(inputPrompt) {
           throw new Error('Priming MCP dispatch was not denied')
         }
       }
+      if (Number(process.env.AGY_FIXTURE_PRIMING_DELAY_MS) > 0) await new Promise(resolve => setTimeout(resolve, Number(process.env.AGY_FIXTURE_PRIMING_DELAY_MS)))
       if (mode !== 'silent') emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'PRIMING_ACK' } })
       emit({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage: { input_tokens: 100, output_tokens: 1, cache_read_tokens: Number(process.env.AGY_FIXTURE_PRIMING_CACHE || 0) } } })
       return emit({ event: 'result', result: { status: 'SUCCESS', ...(mode === 'denied-tool' || mode === 'race-denied-tool' || mode === 'unknown-tool' ? { denied_actions: [{ action: 'mcp' }] } : {}) } })
